@@ -3,7 +3,7 @@
 
 Validates:
 1. 短剧名称 (titles)
-2. 短剧别名 (aliases)
+2. 短剧别名 (aliases): 4-6 chars INCLUDING punctuation
 3. 短剧简介 (synopses): 100-200 chars INCLUDING punctuation, must contain protagonist names
 4. 一句话推荐 (taglines): <= 12 chars INCLUDING punctuation
 
@@ -131,6 +131,8 @@ def check_title_like(
     text: str,
     field_label: str,
     lexicon: dict[str, list[tuple[str, str]]],
+    *,
+    is_alias: bool = False,
 ) -> dict[str, Any]:
     norm = normalize_text(text)
     char_len = len(norm)
@@ -149,12 +151,16 @@ def check_title_like(
             "warnings": warnings,
         }
 
-    if char_len < 2:
-        errors.append(f"字数过短（{char_len}字），建议 4–12 字")
-    elif char_len > 30:
-        errors.append(f"字数超出平台 30 字上限（当前 {char_len} 字）")
-    elif char_len > 15:
-        warnings.append(f"字数偏长（{char_len}字），超过 15 字在竖屏信息流易被截断，建议 4–12 字")
+    if is_alias:
+        if char_len < 4 or char_len > 6:
+            errors.append(f"短剧别名（含标点）为 {char_len} 字，未落在 4–6 字规范区间内")
+    else:
+        if char_len < 2:
+            errors.append(f"字数过短（{char_len}字），建议 4–12 字")
+        elif char_len > 30:
+            errors.append(f"字数超出平台 30 字上限（当前 {char_len} 字）")
+        elif char_len > 15:
+            warnings.append(f"字数偏长（{char_len}字），超过 15 字在竖屏信息流易被截断，建议 4–12 字")
 
     # Forbidden symbols (including 《》 in backend input)
     bad_syms = sorted(set(TITLE_FORBIDDEN_SYMBOLS_RE.findall(norm)))
@@ -391,7 +397,7 @@ def format_report(results: dict[str, Any]) -> str:
 
     sections = [
         ("titles", "1. 短剧名称"),
-        ("aliases", "2. 短剧别名"),
+        ("aliases", "2. 短剧别名（4–6字）"),
         ("synopses", "3. 短剧简介（100–200字含标点，含主角姓名）"),
         ("taglines", "4. 一句话推荐（≤12字含标点）"),
     ]
@@ -446,7 +452,7 @@ def main() -> int:
     results: dict[str, Any] = {
         "lexicon_path": str(lexicon_path),
         "titles": [check_title_like(t, "短剧名称", lexicon) for t in payload["titles"]],
-        "aliases": [check_title_like(a, "短剧别名", lexicon) for a in payload["aliases"]],
+        "aliases": [check_title_like(a, "短剧别名", lexicon, is_alias=True) for a in payload["aliases"]],
         "synopses": [check_synopsis(s, payload["protagonists"], lexicon) for s in payload["synopses"]],
         "taglines": [check_tagline(g, lexicon) for g in payload["taglines"]],
     }
