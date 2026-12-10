@@ -22,6 +22,11 @@ Checks:
                  a `--ref` line, excluding boilerplate phrases & retained terms).
   R03 [WARN] Desensitized wash-copy radar (SequenceMatcher structural similarity
              >=0.60 after masking character names and numbers; advisory only).
+  R04 [WARN] Reference-anchored dialogue cadence drift radar (compares spoken
+             avg length, <=15-char fast-cut ratio, and >=60-char ratio against
+             passed `--ref` scenes; advisory only, never FAIL).
+  D01 [WARN] Anti-monologue-packing radar (flags >=85-char spoken / >=110-char OS
+             lines and consecutive >=65-char spoken lectures; advisory only).
   R05 [FAIL/WARN] Recreation/fusion mapping presence & skeleton/post-write check.
   H01..H06 [FAIL/WARN] Gate 3 `--verify-handoff` artifact & index completeness.
 
@@ -372,7 +377,7 @@ def parse_script_text(content: str, path_label: str = "<memory>", *, is_referenc
             channel = ""
             if re.search(r"\b(?:VO|V\.O\.)\b|画外音", paren, re.IGNORECASE):
                 channel = "VO"
-            elif re.search(r"\b(?:OS|O\.S\.)\b|内心独白|心声", paren, re.IGNORECASE):
+            elif re.search(r"\b(?:OS|O\.S\.)\b|内心|独白|心声", paren, re.IGNORECASE):
                 channel = "OS"
 
             current_scene.lines.append(
@@ -786,6 +791,162 @@ def check_reference_gates(
     return issues
 
 
+# ---------------------------------------------------------------------------
+# Dialogue cadence & anti-packing radars (D01 / R04 · WARN only, never FAIL)
+# ---------------------------------------------------------------------------
+
+
+def clean_spoken_length(text: str) -> int:
+    """Measure spoken char count after stripping inline stage cues and whitespace."""
+    no_paren = RE_INLINE_PAREN.sub("", text)
+    return len(re.sub(r"\s+", "", no_paren))
+
+
+def compute_cadence_metrics(docs: list[ParsedScript]) -> dict[str, Any]:
+    spoken_lens: list[int] = []
+    os_lens: list[int] = []
+    action_lens: list[int] = []
+    for doc in docs:
+        for sc in doc.scenes:
+            for ln in sc.lines:
+                if ln.kind == "action":
+                    al = len(re.sub(r"\s+", "", ln.text))
+                    if al > 0:
+                        action_lens.append(al)
+                elif ln.kind == "dialogue":
+                    dl = clean_spoken_length(ln.text)
+                    if dl <= 0:
+                        continue
+                    if ln.channel == "OS":
+                        os_lens.append(dl)
+                    else:
+                        spoken_lens.append(dl)
+
+    def _stats(vals: list[int]) -> dict[str, Any]:
+        if not vals:
+            return {"count": 0, "avg": 0.0, "p50": 0, "p90": 0, "le15_pct": 0.0, "ge60_pct": 0.0, "ge85_pct": 0.0}
+        sv = sorted(vals)
+        n = len(sv)
+        return {
+            "count": n,
+            "avg": round(sum(sv) / n, 1),
+            "p50": sv[int(n * 0.50)],
+            "p90": sv[min(n - 1, int(n * 0.90))],
+            "le15_pct": round(sum(1 for x in sv if x <= 15) * 100.0 / n, 1),
+            "ge60_pct": round(sum(1 for x in sv if x >= 60) * 100.0 / n, 1),
+            "ge85_pct": round(sum(1 for x in sv if x >= 85) * 100.0 / n, 1),
+        }
+
+    sp = _stats(spoken_lens)
+    os_s = _stats(os_lens)
+    ac_avg = round(sum(action_lens) / len(action_lens), 1) if action_lens else 0.0
+    return {
+        "spoken": sp,
+        "os": {"count": os_s["count"], "avg": os_s["avg"]},
+        "action_avg": ac_avg,
+    }
+
+
+def check_dialogue_cadence(
+    parsed: ParsedScript,
+    ref_docs: list[ParsedScript],
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """D01 (anti-monologue-packing) & R04 (reference-anchored cadence drift). WARN only."""
+    issues: list[dict[str, Any]] = []
+    target_m = compute_cadence_metrics([parsed])
+    ref_m = compute_cadence_metrics(ref_docs) if ref_docs else None
+
+    # D01a & D01b: per-line extreme monologue & consecutive heavy-monologue check
+    for sc in parsed.scenes:
+        prev_spoken_heavy: tuple[int, int] | None = None  # (line_no, char_len)
+        for ln in sc.lines:
+            if ln.kind != "dialogue":
+                continue
+            dl = clean_spoken_length(ln.text)
+            if dl <= 0:
+                continue
+            if ln.channel == "OS":
+                prev_spoken_heavy = None
+                if dl >= 110:
+                    issues.append({
+                        "severity": "WARN",
+                        "code": "D01",
+                        "line": ln.raw_line,
+                        "message": (
+                            f"`{ln.speaker}（OS）` 内心独白达 {dl} 字（≥110字），疑似过度打包复述；"
+                            "若属独自算账/复盘特种长段可注明保留，否则建议精简或拆分。"
+                        ),
+                    })
+            else:
+                if dl >= 85:
+                    issues.append({
+                        "severity": "WARN",
+                        "code": "D01",
+                        "line": ln.raw_line,
+                        "message": (
+                            f"`{ln.speaker}` 单句口播达 {dl} 字（≥85字），疑似单人打包念报告；"
+                            "按案例手法若非配角抛险/反派甩锅/情绪爆发特种长句，建议靠对手追问、质疑或打断拆成短句回合。"
+                        ),
+                    })
+                if dl >= 65:
+                    if prev_spoken_heavy is not None:
+                        issues.append({
+                            "severity": "WARN",
+                            "code": "D01",
+                            "line": ln.raw_line,
+                            "message": (
+                                f"同场连续两句口播均 ≥65 字（第 {prev_spoken_heavy[0]} 行 {prev_spoken_heavy[1]} 字 → "
+                                f"本行 {dl} 字），疑似连续宣讲；建议在两段间插入追问、反咬或动作消化拆开回合。"
+                            ),
+                        })
+                    prev_spoken_heavy = (ln.raw_line, dl)
+                else:
+                    prev_spoken_heavy = None
+
+    sp = target_m["spoken"]
+    # R04: Reference-anchored cadence drift (requires sufficient samples on both sides)
+    if ref_m and ref_m["spoken"]["count"] >= 10 and sp["count"] >= 10:
+        rsp = ref_m["spoken"]
+        drifts: list[str] = []
+        if sp["avg"] > rsp["avg"] * 1.45 and sp["avg"] > 34.0:
+            drifts.append(f"口播均字 {sp['avg']} > 参考 {rsp['avg']}×1.45")
+        if (rsp["le15_pct"] - sp["le15_pct"]) >= 15.0 and sp["le15_pct"] < 25.0:
+            drifts.append(f"≤15字短句占比仅 {sp['le15_pct']}%（参考 {rsp['le15_pct']}%）")
+        if (sp["ge60_pct"] - rsp["ge60_pct"]) >= 12.0 and sp["ge60_pct"] >= 18.0:
+            drifts.append(f"≥60字长句占比达 {sp['ge60_pct']}%（参考 {rsp['ge60_pct']}%）")
+        if drifts:
+            issues.append({
+                "severity": "WARN",
+                "code": "R04",
+                "line": 0,
+                "message": (
+                    f"对白节奏相对参考原场明显偏胖（{'；'.join(drifts)}）——"
+                    "请回查是否把参考剧多轮短句互呛合并成了单人打包汇报（逻辑与事实不减，拆回短句交锋即可）。"
+                ),
+            })
+    elif (not ref_m or ref_m["spoken"]["count"] < 10) and sp["count"] >= 15:
+        # D01c fallback batch cadence check when no reference is supplied
+        batch_flags: list[str] = []
+        if sp["avg"] > 40.0:
+            batch_flags.append(f"口播均字 {sp['avg']} > 40")
+        if sp["le15_pct"] < 20.0:
+            batch_flags.append(f"≤15字短句占比仅 {sp['le15_pct']}%（<20%）")
+        if batch_flags:
+            issues.append({
+                "severity": "WARN",
+                "code": "D01",
+                "line": 0,
+                "message": (
+                    f"本批整体对白偏长（{'；'.join(batch_flags)}），建议复核是否缺少短促快刀句与来回拆段。"
+                ),
+            })
+
+    cadence_meta: dict[str, Any] = {"target": target_m}
+    if ref_m and ref_m["spoken"]["count"] > 0:
+        cadence_meta["reference"] = ref_m
+    return issues, cadence_meta
+
+
 def check_mapping_file(
     mapping_path: Path,
     ref_docs: list[ParsedScript],
@@ -1076,6 +1237,22 @@ def format_report(payload: dict[str, Any]) -> str:
             f"正文统计：{st['path']} ｜ 集头 {st['episodes']} / 场次 {st['scenes']} / "
             f"动作行 {st['action_lines']} / 对白行 {st['dialogue_lines']}"
         )
+        cad = st.get("cadence")
+        if cad and cad.get("target", {}).get("spoken", {}).get("count", 0) > 0:
+            tsp = cad["target"]["spoken"]
+            tos = cad["target"]["os"]
+            tac = cad["target"]["action_avg"]
+            os_part = f" ｜ OS均 {tos['avg']} 字({tos['count']}行)" if tos["count"] else ""
+            lines.append(
+                f"对白节奏画像：口播均 {tsp['avg']} 字（P50={tsp['p50']} / ≤15字 {tsp['le15_pct']}% / "
+                f"≥60字 {tsp['ge60_pct']}%）{os_part} ｜ △均 {tac} 字"
+            )
+            if "reference" in cad:
+                rsp = cad["reference"]["spoken"]
+                lines.append(
+                    f"参考节奏对照：参考原场口播均 {rsp['avg']} 字（P50={rsp['p50']} / "
+                    f"≤15字 {rsp['le15_pct']}% / ≥60字 {rsp['ge60_pct']}%）"
+                )
     if "handoff" in payload:
         hf = payload["handoff"]
         lines.append(
@@ -1287,6 +1464,96 @@ def run_self_test() -> int:
             str(r5_issues),
         )
 
+    # Dialogue cadence tests (D01 / R04)
+    fast_ref_text = "\n".join([
+        "## 第1集【1min00s】",
+        "### 1-1 日 内 车间",
+        "人物：甲、乙",
+        "甲：停手！",
+        "乙：凭什么？",
+        "甲：这批料不对。",
+        "乙：胡说，我刚验过。",
+        "甲：你翻过来看背面。",
+        "乙：这怎么有裂口？",
+        "甲：刚砸出来的。",
+        "乙：谁干的？",
+        "甲：去问二组。",
+        "乙：好，我这就查。",
+        "甲：快点。",
+        "乙：放心。",
+    ])
+    fast_target_text = "\n".join([
+        "第1集",
+        "1-1 日 外 铁棚",
+        "人物：丙、丁",
+        "丙：别动！",
+        "丁：干嘛？",
+        "丙：这块钢有问题。",
+        "丁：刚才秤都过了。",
+        "丙：你擦掉油泥看看。",
+        "丁：断口发白？",
+        "丙：今早刚砸的。",
+        "丁：谁这么大胆？",
+        "丙：查工具箱就知道。",
+        "丁：我马上去拿锤。",
+        "丙：快。",
+        "丁：好。",
+    ])
+    p_fast_ref = parse_script_text(fast_ref_text, "fast_ref.md", is_reference=True)
+    p_fast_tgt = parse_script_text(fast_target_text, "fast_tgt.txt")
+    i_cad_ok, _ = check_dialogue_cadence(p_fast_tgt, [p_fast_ref])
+    assert_case("13. 对齐参考快切短句节奏应 0 D01 / 0 R04 WARN", not i_cad_ok, str(i_cad_ok))
+
+    heavy_lines = [
+        "第1集",
+        "1-1 日 外 铁棚",
+        "人物：丙、丁",
+    ]
+    long_a = "第一，我不是替他求情，我是替全棚算清这笔二十贝点的明账，打折他胳膊今晚过不了铁秤白白亏掉整副好钢，不如留他在棚里天天分拣抵债，以后拆出好钢都按公账码齐，再敢动手脚我自己送他上木筏！"
+    long_b = "第二，你这把滑轮铁弓虽然已经摸到了一级白灯天花板，但单用废机油淬火冷得太慢芯硬不够，必须先盐水急冷三息再转热机油缓冷保韧芯，后天清晨铁匠行开考正规工坊牌照，拿着这半张红章担保条去吧！"
+    for idx_h in range(5):
+        heavy_lines.append(f"丙：{long_a}")
+        heavy_lines.append(f"丁：{long_b}")
+    p_heavy = parse_script_text("\n".join(heavy_lines), "heavy.txt")
+    i_cad_heavy, _ = check_dialogue_cadence(p_heavy, [p_fast_ref])
+    assert_case(
+        "14. 打包长报告+连续>=65字+相对短句参考漂移应同时触发 D01 与 R04（仅 WARN 无 FAIL）",
+        any(x["code"] == "D01" and x["severity"] == "WARN" for x in i_cad_heavy)
+        and any(x["code"] == "R04" and x["severity"] == "WARN" for x in i_cad_heavy)
+        and not any(x["severity"] == "FAIL" for x in i_cad_heavy),
+        str(i_cad_heavy),
+    )
+
+    wordy_ref_lines = ["## 第1集【1min20s】", "### 1-1 日 内 厅堂", "人物：甲、乙"]
+    med_line = "这笔账前后拖了整整三年，账册里每一笔进出都有印信可查，你今日若拿不出实据，休想轻易脱身离去。"
+    for _ in range(10):
+        wordy_ref_lines.append(f"甲：{med_line}")
+    wordy_tgt_lines = ["第1集", "1-1 日 内 厅堂", "人物：丙、丁"]
+    for _ in range(10):
+        wordy_tgt_lines.append("丙：这桩买卖从去年腊月一直谈到今春，契约里每一条银钱交割都写得清清楚楚，今日不把尾款清了谁都别走。")
+    i_wordy, _ = check_dialogue_cadence(
+        parse_script_text("\n".join(wordy_tgt_lines), "wordy_tgt.txt"),
+        [parse_script_text("\n".join(wordy_ref_lines), "wordy_ref.md", is_reference=True)],
+    )
+    assert_case(
+        "15. 参考剧本身为长对白体裁时，同节奏新稿不应误报 R04",
+        not any(x["code"] == "R04" for x in i_wordy),
+        str(i_wordy),
+    )
+
+    os_script = "\n".join([
+        "第1集",
+        "1-1 夜 内 小屋",
+        "人物：丙",
+        "丙（OS）：现在兜里一共四十二贝点，明后两天风暴封海大铁秤还得扣十点，抢囤焦炭机油配件最多花十点，剩二十二点压底，后天黄昏交齐二十件就能收回二百点尾款，把家底翻成两百多点，这笔账稳赚不赔。",
+    ])
+    i_os, _ = check_dialogue_cadence(parse_script_text(os_script, "os.txt"), [])
+    assert_case(
+        "16. 95字以内主角算账 OS 不应误报 D01（OS 阈值放宽至 110 字）",
+        not any(x["code"] == "D01" for x in i_os),
+        str(i_os),
+    )
+
     failed = 0
     for name, ok, detail in results:
         badge = "[PASS]" if ok else "[FAIL]"
@@ -1380,6 +1647,8 @@ def main() -> int:
         issues.extend(check_g01_structure(parsed))
         issues.extend(check_g02_continuity(parsed, args.expected_scenes, prev_parsed))
         issues.extend(check_reference_gates(parsed, ref_docs, spec, retained))
+        cad_issues, cad_meta = check_dialogue_cadence(parsed, ref_docs)
+        issues.extend(cad_issues)
 
         if args.mapping:
             issues.extend(check_mapping_file(Path(args.mapping), ref_docs, spec, retained))
@@ -1392,6 +1661,7 @@ def main() -> int:
             "scenes": len(parsed.scenes),
             "action_lines": action_cnt,
             "dialogue_lines": dialogue_cnt,
+            "cadence": cad_meta,
         }
 
     if args.verify_handoff:
