@@ -13,11 +13,11 @@ description: 中文短剧视频拉片、五层精拆批注、剧本拆解、爆�
 | --- | --- | --- |
 | 视频拉片、把视频拆解/还原成剧本、逐集拆解、逐镜拉片 | 视频拆解 | [video-breakdown.md](references/video-breakdown.md)、[annotated-breakdown.md](references/annotated-breakdown.md)、[script-format.md](references/script-format.md)、[project-records.md](references/project-records.md)；要求全剧人物/主线/五场汇总时再读 analysis.md；精拆稿须用 `scripts/render_annotated_breakdown.py --check` 机检（彩色 HTML 仅在用户主动要求时导出） |
 | 拉片、拆解参考剧本、提取人物/大纲/每5场概括、导出精拆彩色版 | 拉片 | [analysis.md](references/analysis.md)、[annotated-breakdown.md](references/annotated-breakdown.md)、[project-records.md](references/project-records.md)；精拆稿用 `scripts/render_annotated_breakdown.py --check` 机检，用户主动要求彩色 HTML 时用 `--export-html` 生成 |
-| 按参考一比一复刻爆款骨架、节奏、钩子与推进层次，按新大纲合理化写新剧本 | 复刻 | [recreation.md](references/recreation.md)、参考素材及指定范围的拉片资料 |
-| 网文改编、把小说章节或大纲改成短剧 | 网文改编 | [adaptation.md](references/adaptation.md)、指定原著或大纲 |
-| 对标仿写、借参考剧的冲突/节奏/爽点写新故事 | 对标仿写 | [imitation.md](references/imitation.md)、参考素材及目标题材或项目资料 |
-| 多个剧本融合、揉合几部剧的剧情或人物关系、综合多个案例写作 | 按目标选择复刻、续写、改编或仿写 | [case-alignment.md](references/case-alignment.md)、对应模式与各来源资料 |
-| 接着结尾写、续写若干场/集 | 续写 | [continuation.md](references/continuation.md)、采用稿与续写资料 |
+| 按参考一比一复刻爆款骨架、节奏、钩子与推进层次，按新大纲合理化写新剧本 | 复刻 | [recreation.md](references/recreation.md)、[writing-gates.md](references/writing-gates.md)、参考素材及指定范围的拉片资料；每批正文须过四道写作闸门与 `scripts/check_script_batch.py` |
+| 网文改编、把小说章节或大纲改成短剧 | 网文改编 | [adaptation.md](references/adaptation.md)、[writing-gates.md](references/writing-gates.md)、指定原著或大纲；每批正文须过四道写作闸门与 `scripts/check_script_batch.py` |
+| 对标仿写、借参考剧的冲突/节奏/爽点写新故事 | 对标仿写 | [imitation.md](references/imitation.md)、[writing-gates.md](references/writing-gates.md)、参考素材及目标题材或项目资料；每批正文须过四道写作闸门与 `scripts/check_script_batch.py` |
+| 多个剧本融合、揉合几部剧的剧情或人物关系、综合多个案例写作 | 按目标选择复刻、续写、改编或仿写 | [case-alignment.md](references/case-alignment.md)、[writing-gates.md](references/writing-gates.md)、对应模式与各来源资料；每批正文须过四道写作闸门与 `scripts/check_script_batch.py` |
+| 接着结尾写、续写若干场/集 | 续写 | [continuation.md](references/continuation.md)、[writing-gates.md](references/writing-gates.md)、采用稿与续写资料；每批正文须过四道写作闸门与 `scripts/check_script_batch.py` |
 | 上剧信息、剧壳文案、起剧名/别名（4-6字）、写短剧简介（100-200字含主角姓名）、写一句话推荐（12字内）、剧名/剧壳合规审查与改写、更新驳回词库 | 上剧信息 | [submission-packaging.md](references/submission-packaging.md)、[title-compliance.md](references/title-compliance.md)、目标项目索引/方案/人物/主线及已读正文；交付前运行 `scripts/check_submission_meta.py` 机检 |
 | 仅检查、修改某处、修正资料 | 定点处理 | 对应正文、指定范围及 [checks.md](references/checks.md) 的相关项；网文改编还须读 [adaptation.md](references/adaptation.md) 的读取范围、叙述转译与关键时刻展开；逐集审查、局部修订按完整对应原文和整集现稿对照 |
 
@@ -33,7 +33,7 @@ description: 中文短剧视频拉片、五层精拆批注、剧本拆解、爆�
 
 ## 每批 20 场，当前会话串行执行
 
-创作、复刻、续写、网文改编、对标仿写和多剧融合的正文默认每批最多 20 场。总数超过 20 场时，必须按 [分批写作协议](references/batch-writing.md) 在当前会话分批串行执行，上一批完成检查、保存和交接后才开始下一批。写 60 场即依次写 001—020、021—040、041—060；不能先生成全部正文再拆文件，也不能同时起草相互依赖的后续批次。不足 20 场按剩余数量写，不凑数；续写沿用原场号。用户另有明确批量要求时遵从。
+创作、复刻、续写、网文改编、对标仿写和多剧融合的正文默认每批最多 20 场。总数超过 20 场时，必须按 [分批写作协议](references/batch-writing.md) 与 [写作闸门协议](references/writing-gates.md) 在当前会话分批串行执行：每批走完 **Gate 0 写前合理化锁定 → 初稿落盘（先记 `已保存待检查`）→ Gate 1 轻量机检（`scripts/check_script_batch.py` 零 FAIL）→ Gate 2 独立合理化与模式边界回查（有真走偏定点微创、无走偏直接放行，绝不过量纠正）→ Gate 3 活设定滚动更新与 `--verify-handoff` 核销（翻转 `已完成`）** 后，才开始下一批。写 60 场即依次写 001—020、021—040、041—060；不能先生成全部正文再拆文件，也不能同时起草相互依赖的后续批次。不足 20 场按剩余数量写，不凑数；续写沿用原场号。用户另有明确批量要求时遵从。
 
 用户指定的总场数是本次完整任务量，20 场是单批执行量。已获准写正文后，批次间自动串联至总量完成，不每批索要继续或采用确认；用户要求逐批审阅时按要求停留。每五场概括的存储规则不变，批末不等于全剧结局。仅分析、视频还原或定点修改不因这条规则扩成 20 场写作；按集交付仍按实际场数分批，不把 20 集当作 20 场。
 
@@ -64,8 +64,8 @@ description: 中文短剧视频拉片、五层精拆批注、剧本拆解、爆�
 | 开始 | 本次模式、数量、项目位置、准备读取的资料和案例分工；这是计划，尚未读到的材料不称已读 |
 | 读取与复用后 | 实际读取文件及集/场或章段，来源版本；哪些已有分析被复用，哪些缺失或需更新；完整正文、摘要和未读范围分清 |
 | 起草前 | 本批当前事实与要解决的冲突；有案例时给真实来源片段和具体借用点，多案例说明分别贡献什么及关键取舍 |
-| 回查修正后 | 实际核对的新稿范围、发现的问题位置、已采取的修正与仍有的缺口；没有发现问题时说明实际检查项，不编造问题或质量分 |
-| 保存后 | 已写入文件的路径、覆盖范围和采用情况，索引更新点与未完成项；保存失败如实说明 |
+| 回查修正后 | Gate 1 `scripts/check_script_batch.py` 机检结果（PASS/WARN/FAIL）、Gate 2 独立回查范围（宏观/人物性格情感/具体因果合理化及复刻融合校准）、发现的真走偏位置与定点微创修正及复检结果；无走偏时如实说明核查项并放行，不编造问题或质量分 |
+| 保存后 | 已写入文件的路径、覆盖范围、活设定滚动更新点、Gate 3 `--verify-handoff` 核销结果、采用情况、索引更新点与未完成项；保存失败如实说明 |
 
 按当前任务报告经过的阶段，长任务在实际批次完成时更新，不为凑进度生成无关分析。报告结论和证据即可，不输出冗长临时构思。进度中的来源和范围与保存记录一致；检查必须对实际正文执行，不能用“已自检”“已融合”等标签代替。只读查询不虚报起草、纠偏或保存。
 
@@ -138,4 +138,4 @@ description: 中文短剧视频拉片、五层精拆批注、剧本拆解、爆�
 不要让所有人都像审核员、律师或专业讲解员。
 不同人物必须有不同的脾气、说话方式和表达习惯。
 
-交付前按 [checks.md](references/checks.md) 对照实际正文回查，修复发现的问题后再交付。读取材料、场数正确和格式齐全不能代替剧情检查；依据各模式要求，核对正文里的事件、对白或动作，不用虚构高分或效果百分比代替验证。
+交付前必须按 [writing-gates.md](references/writing-gates.md) 与 [checks.md](references/checks.md) 完成四道写作闸门（含 `scripts/check_script_batch.py` 轻量客观机检与独立回查，落盘半页 `检查记录/第A-B场.md` 并过 `--verify-handoff` 核销），修复真走偏后再交付。同时严守防过量纠正铁律：**不替参考剧教编剧、无病不硬改、只做定点微创**——保住爆款节奏与劲儿，只锁死宏观、人物性格情感与具体因果的本土合理化，不用虚构高分或效果百分比代替验证。
