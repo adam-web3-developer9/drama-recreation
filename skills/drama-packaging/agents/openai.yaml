@@ -1,0 +1,13 @@
+interface:
+  display_name: "短剧上剧包装与剧壳合规"
+  short_description: "生成与合规审查短剧名称、4-6字别名、100-200字含主角名简介及12字内一句话推荐"
+  default_prompt: "使用 $drama-packaging，读取项目真实主角与剧情，生成或审查上剧四件套（名称/4-6字别名/100-200字简介/12字内一句话推荐），并通过 check_submission_meta.py 合规与字数机检。"
+  icon_small: "assets/icon.svg"
+  icon_large: "assets/icon.svg"
+policy:
+  products:
+  - "chatgpt"
+  - "codex"
+  - "api"
+  - "atlas"
+  allow_implicit_invocation: true

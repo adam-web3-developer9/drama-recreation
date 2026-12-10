@@ -1,0 +1,13 @@
+interface:
+  display_name: "短剧拉片与五层精拆"
+  short_description: "短剧视频拉片还原、五层精拆批注、彩色HTML可视化导出与爆款表现手法拆解"
+  default_prompt: "使用 $drama-breakdown，按我的要求完成视频拉片还原、五层精拆批注或参考剧人物/五场概括/动作对白表现手法拆解，通过 render_annotated_breakdown.py 机检并更新素材索引。"
+  icon_small: "assets/icon.svg"
+  icon_large: "assets/icon.svg"
+policy:
+  products:
+  - "chatgpt"
+  - "codex"
+  - "api"
+  - "atlas"
+  allow_implicit_invocation: true

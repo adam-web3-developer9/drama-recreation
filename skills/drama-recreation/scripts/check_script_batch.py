@@ -844,6 +844,7 @@ def compute_cadence_metrics(docs: list[ParsedScript]) -> dict[str, Any]:
         "spoken": sp,
         "os": {"count": os_s["count"], "avg": os_s["avg"]},
         "action_avg": ac_avg,
+        "action_count": len(action_lens),
     }
 
 
@@ -851,15 +852,28 @@ def check_dialogue_cadence(
     parsed: ParsedScript,
     ref_docs: list[ParsedScript],
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """D01 (anti-monologue-packing) & R04 (reference-anchored cadence drift). WARN only."""
+    """D01 (anti-monologue-packing), D02 (action-line packing), & R04 (reference-anchored cadence drift). WARN only."""
     issues: list[dict[str, Any]] = []
     target_m = compute_cadence_metrics([parsed])
     ref_m = compute_cadence_metrics(ref_docs) if ref_docs else None
 
-    # D01a & D01b: per-line extreme monologue & consecutive heavy-monologue check
+    # D01a, D01b & D02a: per-line extreme monologue, consecutive heavy-monologue, and bloated action line check
     for sc in parsed.scenes:
         prev_spoken_heavy: tuple[int, int] | None = None  # (line_no, char_len)
         for ln in sc.lines:
+            if ln.kind == "action":
+                al = len(re.sub(r"\s+", "", ln.text))
+                if al >= 120:
+                    issues.append({
+                        "severity": "WARN",
+                        "code": "D02",
+                        "line": ln.raw_line,
+                        "message": (
+                            f"`△` 画面动作行达 {al} 字（≥120字），疑似把多镜连续动作或小说化背景解释塞入单行；"
+                            "若非必需的复杂机械/生图视觉特写，建议按『一镜一动』拆成清晰短拍点。"
+                        ),
+                    })
+                continue
             if ln.kind != "dialogue":
                 continue
             dl = clean_spoken_length(ln.text)
@@ -914,14 +928,22 @@ def check_dialogue_cadence(
             drifts.append(f"≤15字短句占比仅 {sp['le15_pct']}%（参考 {rsp['le15_pct']}%）")
         if (sp["ge60_pct"] - rsp["ge60_pct"]) >= 12.0 and sp["ge60_pct"] >= 18.0:
             drifts.append(f"≥60字长句占比达 {sp['ge60_pct']}%（参考 {rsp['ge60_pct']}%）")
+        if (
+            ref_m.get("action_count", 0) >= 10
+            and target_m.get("action_count", 0) >= 10
+            and ref_m["action_avg"] > 0
+            and target_m["action_avg"] > ref_m["action_avg"] * 2.1
+            and target_m["action_avg"] > 52.0
+        ):
+            drifts.append(f"△动作行均字 {target_m['action_avg']} > 参考 {ref_m['action_avg']}×2.1")
         if drifts:
             issues.append({
                 "severity": "WARN",
                 "code": "R04",
                 "line": 0,
                 "message": (
-                    f"对白节奏相对参考原场明显偏胖（{'；'.join(drifts)}）——"
-                    "请回查是否把参考剧多轮短句互呛合并成了单人打包汇报（逻辑与事实不减，拆回短句交锋即可）。"
+                    f"动作/对白节奏相对参考原场明显偏胖（{'；'.join(drifts)}）——"
+                    "请回查是否丢掉了参考原场的短切表现手法（事实与逻辑不减，拆回短句交锋与一镜一动即可）。"
                 ),
             })
     elif (not ref_m or ref_m["spoken"]["count"] < 10) and sp["count"] >= 15:
@@ -940,6 +962,14 @@ def check_dialogue_cadence(
                     f"本批整体对白偏长（{'；'.join(batch_flags)}），建议复核是否缺少短促快刀句与来回拆段。"
                 ),
             })
+
+    if target_m.get("action_count", 0) >= 10 and target_m["action_avg"] > 60.0:
+        issues.append({
+            "severity": "WARN",
+            "code": "D02",
+            "line": 0,
+            "message": f"本批 `△` 画面动作行整体偏臃肿（均字 {target_m['action_avg']} > 60），建议按一镜一动拆分多镜堆砌段落。",
+        })
 
     cadence_meta: dict[str, Any] = {"target": target_m}
     if ref_m and ref_m["spoken"]["count"] > 0:
@@ -980,6 +1010,14 @@ def check_mapping_file(
             "code": "R05",
             "line": 1,
             "message": "写作对应文件未见「合理化设计/拟实现」栏目，请确认已完成拿过来时的本土合理化转译。",
+        })
+
+    if not any(k in text for k in ("表现手法", "动作与对白", "动作对白", "演法", "拆句", "短句", "实物")):
+        issues.append({
+            "severity": "WARN",
+            "code": "R05",
+            "line": 1,
+            "message": "写作对应文件未见「原场动作与对白表现手法（筋）」提取与落法记录，建议按『骨同·筋同·肉异』补明实物替台词与短句拆回合手法。",
         })
 
     if "写后" not in text and "实际落点" not in text and "纠偏" not in text:
@@ -1179,8 +1217,8 @@ def verify_handoff(
             "message": f"模式 `{mode}` 缺少 `稿件资料/{version}/写作对应/` 下对应 `{start}-{end}` 场的写作对应文件。",
         })
 
-    # 6. Living canon records & project index
-    for name in ("人物与核心设定.md", "当前剧情状态.md"):
+    # 6. Living canon records (including action/dialogue craft card) & project index
+    for name in ("人物与核心设定.md", "当前剧情状态.md", "推进情绪与表现手法.md"):
         p = ver_docs / name
         if p.is_file() and p.read_text(encoding="utf-8-sig").strip():
             meta["checked_files"][name] = str(p)
@@ -1189,7 +1227,7 @@ def verify_handoff(
                 "severity": "WARN",
                 "code": "H06",
                 "line": 0,
-                "message": f"未见或为空：`稿件资料/{version}/{name}`（请确认本批活设定与状态变化已滚动回填）。",
+                "message": f"未见或为空：`稿件资料/{version}/{name}`（请确认活设定、剧情状态与本剧动作对白表现手法卡已就位）。",
             })
 
     index_file = project_dir / "项目索引.md"
@@ -1430,15 +1468,28 @@ def run_self_test() -> int:
         (proj / "稿件资料" / "v1" / "五场概括" / "第001-002场.md").write_text("# 五场概括\n", encoding="utf-8")
         (proj / "稿件资料" / "v1" / "批次交接" / "第001-002场.md").write_text("# 交接\n", encoding="utf-8")
         (proj / "稿件资料" / "v1" / "写作对应" / "第001-002场.md").write_text(
-            "| 目标 | 骨架 | 合理化设计 | 写后实际落点 |\n|---|---|---|---|\n| 1-1 | 施压 | 新事件 | 已落实 |\n",
+            "| 目标 | 去壳骨架 | 原场表现手法 | 合理化设计 | 写后实际落点 |\n"
+            "|---|---|---|---|---|\n"
+            "| 1-1 | 施压 | 实物动作替台词+短句顶牛 | 新事件 | 已落实 |\n",
             encoding="utf-8",
         )
         (proj / "稿件资料" / "v1" / "人物与核心设定.md").write_text("# 人物\n沈铮\n", encoding="utf-8")
         (proj / "稿件资料" / "v1" / "当前剧情状态.md").write_text("# 状态\n", encoding="utf-8")
+        (proj / "稿件资料" / "v1" / "推进情绪与表现手法.md").write_text("# 动作与对白表现手法卡\n", encoding="utf-8")
         (proj / "项目索引.md").write_text("# 项目索引\n当前版本：v1\n", encoding="utf-8")
 
         h_issues, _ = verify_handoff(proj, "v1", "1-2", "recreation", None)
         assert_case("10. Gate 3 落盘齐备核销（完整项目）应 PASS", not h_issues, str(h_issues))
+
+        # Remove 推进情绪与表现手法.md and verify H06 WARN
+        (proj / "稿件资料" / "v1" / "推进情绪与表现手法.md").unlink()
+        h_craft_miss, _ = verify_handoff(proj, "v1", "1-2", "recreation", None)
+        assert_case(
+            "10b. Gate 3 缺失推进情绪与表现手法卡应触发 H06 WARN",
+            any(x["code"] == "H06" and x["severity"] == "WARN" for x in h_craft_miss),
+            str(h_craft_miss),
+        )
+        (proj / "稿件资料" / "v1" / "推进情绪与表现手法.md").write_text("# 动作与对白表现手法卡\n", encoding="utf-8")
 
         # Remove check record and verify H02 FAIL
         (proj / "稿件资料" / "v1" / "检查记录" / "第001-002场.md").unlink()
@@ -1459,8 +1510,8 @@ def run_self_test() -> int:
         )
         r5_issues = check_mapping_file(bad_map, [p_ref_a], {}, set())
         assert_case(
-            "12. R05 写作对应「去壳骨架」栏残留参考原人名应触发 WARN",
-            any(x["code"] == "R05" and x["severity"] == "WARN" for x in r5_issues),
+            "12. R05 写作对应「去壳骨架」栏残留参考原人名且缺表现手法栏应触发 WARN",
+            sum(1 for x in r5_issues if x["code"] == "R05" and x["severity"] == "WARN") >= 2,
             str(r5_issues),
         )
 
@@ -1552,6 +1603,20 @@ def run_self_test() -> int:
         "16. 95字以内主角算账 OS 不应误报 D01（OS 阈值放宽至 110 字）",
         not any(x["code"] == "D01" for x in i_os),
         str(i_os),
+    )
+
+    bloated_action_script = "\n".join([
+        "第1集",
+        "1-1 日 外 铁棚",
+        "人物：丙",
+        "△丙蹲在泥水坑边一言不发地盯着地上那块裂成两半的厚钢板，脑海里回想起三天前刚下船时兜里只剩三枚铜贝点的窘迫处境，紧接着又起身走到墙角翻出两把生锈大铁锤和一桶发黑废机油，慢条斯理地拧开底盖挑出里头卡死齿轮的白盐结晶再重新扣紧螺栓试摇了三圈确认顺滑无比。",
+    ])
+    i_d02, _ = check_dialogue_cadence(parse_script_text(bloated_action_script, "d02.txt"), [])
+    assert_case(
+        "17. 单条 △ 画面动作行 >=120 字塞入多镜与心理回顾应触发 D02 WARN（不硬拦 FAIL）",
+        any(x["code"] == "D02" and x["severity"] == "WARN" for x in i_d02)
+        and not any(x["severity"] == "FAIL" for x in i_d02),
+        str(i_d02),
     )
 
     failed = 0
