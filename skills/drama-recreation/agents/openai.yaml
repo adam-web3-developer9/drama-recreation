@@ -1,7 +1,7 @@
 interface:
   display_name: "短剧复刻·融合·续写·改编"
   short_description: "爆款短剧骨筋肉一比一复刻、多剧融合、续写与网文改编（内置四道写作闸门与对白节奏机检）"
-  default_prompt: "使用 $drama-recreation，先读项目索引、完整原文窗口与参考剧表现手法，按骨同·筋同·肉异原则完成剧本写作，并通过四道写作闸门与 check_script_batch.py 核销。"
+  default_prompt: "使用 $drama-recreation，按任务读取对应原场和采用稿，保住情绪推进、表现手法和揭晓时机。用本剧人物与筹码演出关键变化，按写作流程回查并交付。"
   icon_small: "assets/icon.svg"
   icon_large: "assets/icon.svg"
 policy:

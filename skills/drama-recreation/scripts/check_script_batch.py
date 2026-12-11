@@ -2,8 +2,7 @@
 """Zero-dependency batch validator & handoff verifier for drama-recreation scripts.
 
 Design philosophy:
-  Only enforces objective, zero-false-positive gates so it never over-corrects
-  hit-drama pacing, rapid dialogue, or stylized characterization. Deep story
+  Distinguishes structural errors from advisory signals about writing. Deep story
   rationalization (macro worldview, character personality/emotion, concrete
   causality, and recreation/fusion localization) is handled by Gate 2 semantic
   review in references/writing-gates.md.
@@ -15,18 +14,18 @@ Checks:
              no empty scenes or lazy omission placeholders).
   G02 [FAIL] Scene count & numbering continuity (both `1-1` ep-scene and
              `第001场` sequential numbering, plus optional `--prev` continuity).
-  R01/F01 [FAIL] Reference entity leak guard (auto-extracts named characters
-                 from `--ref` files + optional `source_entities` in `--plan`,
-                 respecting user-specified retained terms).
-  R02/F02 [FAIL] Literal copy guard (>=12 consecutive CJK/alnum chars matching
-                 a `--ref` line, excluding boilerplate phrases & retained terms).
+  R01/F01 [FAIL] Character use of inferred reference names or an explicitly
+                 forbidden source term, respecting target names and retained terms.
+  R02/F02 [WARN/FAIL] Isolated literal matches (>=12 normalized characters)
+                 prompt review. Declared signature_lines or two consecutive,
+                 distinct literal matches in source order are hard evidence.
   R03 [WARN] Desensitized wash-copy radar (SequenceMatcher structural similarity
              >=0.60 after masking character names and numbers; advisory only).
   R04 [WARN] Reference-anchored dialogue cadence drift radar (compares spoken
              avg length, <=15-char fast-cut ratio, and >=60-char ratio against
              passed `--ref` scenes; advisory only, never FAIL).
   D01 [WARN] Anti-monologue-packing radar (flags >=85-char spoken / >=110-char OS
-             lines and consecutive >=65-char spoken lectures; advisory only).
+             lines and adjacent >=65-char lines by the same speaker; advisory only).
   R05 [FAIL/WARN] Recreation/fusion mapping presence & skeleton/post-write check.
   H01..H06 [FAIL/WARN] Gate 3 `--verify-handoff` artifact & index completeness.
 
@@ -88,9 +87,9 @@ RE_POLLUTION_LINES = (
     re.compile(r"^【(?:画面|动作|对话|台词|场景|人物|本集断章卡点|情绪流变|镜头)】"),
 )
 
-RE_LAZY_PLACEHOLDERS = (
-    re.compile(r"[（(\[【]?\s*(?:此处省略|此处略|以下略|同上略|其余同理|省略若干|略去\d+|格式参照前文)"),
-    re.compile(r"^(?:同上|……略……|\.{3,}略\.{3,})$"),
+RE_LAZY_MARKER = re.compile(
+    r"(?:此处省略|此处略|以下略|同上略|其余同理|省略若干|略去\d+|格式参照前文|同上|……略……|\.{3,}略\.{3,})"
+    r"(?:[零一二两三四五六七八九十百千万\d]+|若干)?(?:行|字|句|场|段|场次|对白|台词|内容|动作|剧情|打斗|对话|过程)*[。.…]*"
 )
 
 INVALID_SPEAKER_NAMES = {"人物", "出场人物", "角色", "主角", "反派", "配角", "内心", "独白", "心声"}
@@ -120,6 +119,7 @@ BOILERPLATE_PHRASES = {
     "今天谁也救不了你", "你最好想清楚再说话", "这不可能绝对不可能", "给我把他赶出去",
     "把东西交出来", "你凭什么这么说", "我劝你识相一点", "你还有什么话好说",
     "全场一片哗然", "众人面面相觑", "所有人倒吸一口凉气", "空气瞬间凝固",
+    "您拨打的电话暂时无法接通", "请在这里签上您的姓名和联系电话",
 }
 
 RE_NORM_STRIP = re.compile(r"[^\u4e00-\u9fffA-Za-z0-9]+")
@@ -219,23 +219,32 @@ def parse_script_text(content: str, path_label: str = "<memory>", *, is_referenc
         if not is_reference:
             polluted = any(pat.search(stripped) for pat in RE_POLLUTION_LINES)
             if polluted:
-                parsed.issues.append({
+                issue = {
                     "severity": "FAIL",
                     "code": "G01",
                     "line": line_no,
                     "message": f"纯净正文混入分析/批注或旧模板标签：{stripped[:50]}",
-                })
+                }
+                if stripped.startswith(("【动作】", "【画面】", "【对话】")):
+                    issue["tag"] = stripped[:4]
+                parsed.issues.append(issue)
                 continue
 
-            for lazy_pat in RE_LAZY_PLACEHOLDERS:
-                if lazy_pat.search(stripped):
-                    parsed.issues.append({
-                        "severity": "FAIL",
-                        "code": "G01",
-                        "line": line_no,
-                        "message": f"检测到偷懒省略占位符：{stripped[:50]}",
-                    })
-                    break
+            # A marker replacing a beat is an omission. Characters may also
+            # quote or discuss exactly these words in performed dialogue.
+            marker = stripped.removeprefix("△").strip()
+            speech = RE_SPEAKER_LINE.match(stripped)
+            if speech:
+                marker = speech.group(4).strip()
+                if not marker.startswith(("（", "(", "【", "[")):
+                    marker = ""
+            if RE_LAZY_MARKER.fullmatch(marker.strip().rstrip("。").strip("（）()【】[] \t")):
+                parsed.issues.append({
+                    "severity": "FAIL",
+                    "code": "G01",
+                    "line": line_no,
+                    "message": f"检测到省略占位符：{stripped[:50]}",
+                })
 
         m_ep = RE_EP_HEADER.match(stripped)
         if m_ep:
@@ -408,6 +417,7 @@ def parse_gate_spec(plan_path: Path) -> dict[str, list[str]]:
     spec: dict[str, list[str]] = {
         "characters": [],
         "source_entities": [],
+        "signature_lines": [],
         "retained_terms": [],
     }
     if not plan_path.exists():
@@ -425,7 +435,8 @@ def parse_gate_spec(plan_path: Path) -> dict[str, list[str]]:
         k, v = re.split(r"[:：]", line, maxsplit=1)
         key = k.strip().lower()
         if key in spec:
-            items = [x.strip() for x in re.split(r"[、,，]+", v.strip()) if x.strip()]
+            # A signature is a whole phrase (punctuation included), one per line.
+            items = [v.strip()] if key == "signature_lines" else [x.strip() for x in re.split(r"[、,，]+", v.strip()) if x.strip()]
             spec[key].extend(items)
     return spec
 
@@ -674,118 +685,130 @@ def check_reference_gates(
     code_entity = "F01" if is_fusion else "R01"
     code_copy = "F02" if is_fusion else "R02"
 
-    target_names = set(spec.get("characters", []))
+    approved_names = set(spec.get("characters", []))
+    explicit_entities = set(spec.get("source_entities", []))
+    target_names = set(approved_names)
     for sc in parsed.scenes:
         target_names.update(sc.characters)
 
     # 1. R01 / F01: Reference entity leak detection
     entity_sources: dict[str, str] = {}
-    for ent in spec.get("source_entities", []):
-        if ent and ent not in retained_terms and ent not in target_names:
+    for ent in explicit_entities:
+        if ent and ent not in retained_terms and ent not in approved_names:
             entity_sources[ent] = "创作方案 source_entities"
 
-    all_ref_names: set[str] = set()
     for rdoc in ref_docs:
         rlabel = Path(rdoc.path).name
         rnames = extract_named_entities_from_ref(rdoc)
-        all_ref_names.update(rnames)
         for ent in rnames:
-            if ent not in retained_terms and ent not in target_names and ent not in entity_sources:
+            if ent not in retained_terms and ent not in approved_names and ent not in entity_sources:
                 entity_sources[ent] = rlabel
 
-    # Scan target script lines & character lists for leaked reference entities
+    # Explicit source terms are literal bans. Inferred
+    # cast names can be ordinary words when they occur inside Chinese prose.
     if entity_sources:
-        sorted_entities = sorted(entity_sources.keys(), key=len, reverse=True)
+        exemptions = {}
+        for ent in entity_sources:
+            allowed = approved_names if ent in explicit_entities else target_names
+            exemptions[ent] = sorted((t for t in allowed | retained_terms if t != ent and ent in t),
+                                      key=len, reverse=True)
+        sources = sorted(entity_sources.items())
         for sc in parsed.scenes:
-            check_targets: list[tuple[int, str]] = [(sc.raw_line, f"{sc.header} {sc.characters_raw}")]
+            check_targets = [(sc.raw_line, sc.header, "", "header")]
+            check_targets.extend((sc.raw_line, nm, nm, "cast") for nm in sc.characters)
             for ln in sc.lines:
-                check_targets.append((ln.raw_line, ln.raw))
-            for ln_no, txt in check_targets:
-                for ent in sorted_entities:
-                    if ent in txt:
-                        # Skip if entity is substring of a valid target character or retained term present here
-                        if any(ent in allowed and allowed in txt for allowed in (target_names | retained_terms)):
+                check_targets.append((ln.raw_line, ln.text, ln.speaker, ln.kind))
+            for ln_no, txt, speaker, kind in check_targets:
+                for ent, source in sources:
+                    if ent != speaker and ent not in txt:
+                        continue
+                    mention = txt
+                    for term in exemptions[ent]:
+                        mention = mention.replace(term, "◇")
+                    if ent != speaker and ent not in mention:
+                        continue
+                    if ent not in explicit_entities and ent != speaker:
+                        name = re.escape(ent)
+                        addressed = kind == "dialogue" and re.match(name + r"[，,！!？?]", mention)
+                        actor = kind == "action" and re.search(
+                            r"(?:^|[，。；：、\s])" + name +
+                            r"(?:把|将|被|向|从|朝|抬|推|站|走|伸|转|冲|说|喊|问|拿|一把)", mention
+                        )
+                        if not (addressed or actor):
                             continue
-                        issues.append({
-                            "severity": "FAIL",
-                            "code": code_entity,
-                            "line": ln_no,
-                            "message": (
-                                f"疑似泄漏参考剧专名/原人名「{ent}」（来源：{entity_sources[ent]}）；"
-                                "若为用户明确保留项，请通过 `--retain` 或方案 `retained_terms` 登记豁免。"
-                            ),
-                        })
+                    issues.append({
+                        "severity": "FAIL", "code": code_entity, "line": ln_no,
+                        "message": f"使用参考专名「{ent}」（来源：{source}）；保留项可用 `--retain` 登记。",
+                    })
 
-    # 2. R02/F02 (literal copy >=10 chars) + R03 (desensitized wash-copy radar, WARN)
+    # 2. Evaluate unprotected fragments separately. A fixed phrase or retained
+    # term in the middle of a line must not exempt an unrelated copied passage.
     if not ref_docs:
         return issues
 
-    ref_pool: list[tuple[str, int, str, str, str]] = []  # (label, raw_line, raw_text, norm_text, desens_text)
-    for rdoc in ref_docs:
-        rlabel = Path(rdoc.path).name
+    protected = {clean_norm(t) for t in BOILERPLATE_PHRASES | retained_terms} - {""}
+    separator = re.compile("|".join(map(re.escape, sorted(protected, key=len, reverse=True))))
+    signatures = {clean_norm(t) for t in spec.get("signature_lines", [])} - {""}
+
+    def fragments(text: str) -> list[str]:
+        return [part for part in separator.split(clean_norm(RE_INLINE_PAREN.sub("", text))) if part]
+
+    ref_pool = []
+    for doc_idx, rdoc in enumerate(ref_docs):
         rnames = extract_named_entities_from_ref(rdoc) | set(spec.get("source_entities", []))
-        for sc in rdoc.scenes:
-            for ln in sc.lines:
+        for scene_idx, sc in enumerate(rdoc.scenes):
+            for beat, ln in enumerate(sc.lines):
                 if ln.kind not in ("action", "dialogue"):
                     continue
-                body = RE_INLINE_PAREN.sub("", ln.text)
-                norm = clean_norm(body)
-                if len(norm) < 10:
-                    continue
-                desens = desensitize_line(body, rnames)
-                ref_pool.append((rlabel, ln.raw_line, ln.raw, norm, desens))
+                for part in fragments(ln.text):
+                    if len(part) >= 10 or any(sig in part for sig in signatures):
+                        ref_pool.append(((doc_idx, scene_idx, beat), rdoc.path, ln, part, desensitize_line(part, rnames)))
 
-    if not ref_pool:
-        return issues
-
+    ordered_signatures = sorted(signatures, key=lambda sig: (-len(sig), sig))
     for sc in parsed.scenes:
+        previous: dict[tuple[int, int, int], set[str]] = {}
         for ln in sc.lines:
+            current: dict[tuple[int, int, int], set[str]] = {}
+            literal = None
+            best_warn = None
             if ln.kind not in ("action", "dialogue"):
+                previous = {}
                 continue
-            body = RE_INLINE_PAREN.sub("", ln.text)
-            norm = clean_norm(body)
-            if len(norm) < 10:
-                continue
-            if any(clean_norm(rt) and clean_norm(rt) in norm for rt in retained_terms):
-                continue
-
-            desens_t = desensitize_line(body, target_names)
-            hit_literal = False
-            best_warn: tuple[float, str, int, str] | None = None
-
-            for rlabel, rline, rraw, rnorm, rdesens in ref_pool:
-                lcs = longest_common_substring(norm, rnorm, min_len=12)
-                if len(lcs) >= 12:
-                    # Skip boilerplate phrases
-                    if any(lcs in bp or bp in lcs for bp in BOILERPLATE_PHRASES):
-                        continue
-                    issues.append({
-                        "severity": "FAIL",
-                        "code": code_copy,
-                        "line": ln.raw_line,
-                        "message": (
-                            f"与参考 `{rlabel}` 第 {rline} 行存在连续 {len(lcs)} 字原句重合「{lcs}」；"
-                            "请按本剧人物与处境原创改写（用户指定保留项可加 `--retain`）。"
-                        ),
-                    })
-                    hit_literal = True
-                    break
-
-                if len(desens_t) >= 12 and len(rdesens) >= 12:
-                    sim = structural_similarity(desens_t, rdesens)
-                    if sim >= 0.60 and (best_warn is None or sim > best_warn[0]):
-                        best_warn = (sim, rlabel, rline, rraw)
-
-            if not hit_literal and best_warn is not None:
-                sim, rlabel, rline, rraw = best_warn
+            for part in fragments(ln.text):
+                desens = desensitize_line(part, target_names)
+                for key, path, ref_line, ref_part, ref_desens in ref_pool:
+                    signature = next((sig for sig in ordered_signatures
+                                      if sig in part and sig in ref_part), "")
+                    match = signature or longest_common_substring(part, ref_part)
+                    if signature or len(match) >= 12:
+                        current.setdefault(key, set()).add(match)
+                        doc, scene, beat = key
+                        consecutive = any(other not in match and match not in other
+                                          for other in previous.get((doc, scene, beat - 1), ()))
+                        reason = ""
+                        if signature:
+                            reason = "方案指定的标志性原句"
+                        elif consecutive:
+                            reason = "相邻两行与同一原场连续重合"
+                        score = (bool(reason), len(match))
+                        if literal is None or score > literal[0]:
+                            literal = (score, reason, match, Path(path).name, ref_line.raw_line)
+                    elif min(len(desens), len(ref_desens)) >= 12:
+                        sim = structural_similarity(desens, ref_desens)
+                        if sim >= 0.60 and (best_warn is None or sim > best_warn[0]):
+                            best_warn = (sim, Path(path).name, ref_line.raw_line)
+            previous = current
+            if literal:
+                _, reason, match, label, line = literal
                 issues.append({
-                    "severity": "WARN",
-                    "code": "R03",
-                    "line": ln.raw_line,
-                    "message": (
-                        f"脱敏句式相似度 {sim:.2f}（对照 `{rlabel}` 第 {rline} 行：`{rraw[:36]}`）——"
-                        "疑似换皮洗稿或句式直译，请核查是否已合理化转译（合理巧合可保留并说明）。"
-                    ),
+                    "severity": "FAIL" if reason else "WARN", "code": code_copy, "line": ln.raw_line,
+                    "message": f"{reason or '单处字面重合，供回读'}：与参考 `{label}` 第 {line} 行共用「{match}」。",
+                })
+            elif best_warn:
+                sim, label, line = best_warn
+                issues.append({
+                    "severity": "WARN", "code": "R03", "line": ln.raw_line,
+                    "message": f"脱敏句式相似度 {sim:.2f}（参考 `{label}` 第 {line} 行），供回读。",
                 })
 
     return issues
@@ -859,8 +882,10 @@ def check_dialogue_cadence(
 
     # D01a, D01b & D02a: per-line extreme monologue, consecutive heavy-monologue, and bloated action line check
     for sc in parsed.scenes:
-        prev_spoken_heavy: tuple[int, int] | None = None  # (line_no, char_len)
+        prev_spoken_heavy: LineEntry | None = None
         for ln in sc.lines:
+            if ln.kind != "dialogue":
+                prev_spoken_heavy = None
             if ln.kind == "action":
                 al = len(re.sub(r"\s+", "", ln.text))
                 if al >= 120:
@@ -870,7 +895,7 @@ def check_dialogue_cadence(
                         "line": ln.raw_line,
                         "message": (
                             f"`△` 画面动作行达 {al} 字（≥120字），疑似把多镜连续动作或小说化背景解释塞入单行；"
-                            "若非必需的复杂机械/生图视觉特写，建议按『一镜一动』拆成清晰短拍点。"
+                            "可回看这段动作的先后是否容易看懂。"
                         ),
                     })
                 continue
@@ -878,6 +903,7 @@ def check_dialogue_cadence(
                 continue
             dl = clean_spoken_length(ln.text)
             if dl <= 0:
+                prev_spoken_heavy = None
                 continue
             if ln.channel == "OS":
                 prev_spoken_heavy = None
@@ -888,7 +914,7 @@ def check_dialogue_cadence(
                         "line": ln.raw_line,
                         "message": (
                             f"`{ln.speaker}（OS）` 内心独白达 {dl} 字（≥110字），疑似过度打包复述；"
-                            "若属独自算账/复盘特种长段可注明保留，否则建议精简或拆分。"
+                            "可回听这段独白的情绪推进。"
                         ),
                     })
             else:
@@ -899,21 +925,21 @@ def check_dialogue_cadence(
                         "line": ln.raw_line,
                         "message": (
                             f"`{ln.speaker}` 单句口播达 {dl} 字（≥85字），疑似单人打包念报告；"
-                            "按案例手法若非配角抛险/反派甩锅/情绪爆发特种长句，建议靠对手追问、质疑或打断拆成短句回合。"
+                            "可回看这段话是否撑住当场交锋。"
                         ),
                     })
                 if dl >= 65:
-                    if prev_spoken_heavy is not None:
+                    if prev_spoken_heavy and prev_spoken_heavy.speaker == ln.speaker:
                         issues.append({
                             "severity": "WARN",
                             "code": "D01",
                             "line": ln.raw_line,
                             "message": (
-                                f"同场连续两句口播均 ≥65 字（第 {prev_spoken_heavy[0]} 行 {prev_spoken_heavy[1]} 字 → "
-                                f"本行 {dl} 字），疑似连续宣讲；建议在两段间插入追问、反咬或动作消化拆开回合。"
+                                f"`{ln.speaker}` 连续两段口播均 ≥65 字（第 {prev_spoken_heavy.raw_line} 行与本行），"
+                                "可回看是否重复说明。"
                             ),
                         })
-                    prev_spoken_heavy = (ln.raw_line, dl)
+                    prev_spoken_heavy = ln
                 else:
                     prev_spoken_heavy = None
 
@@ -942,25 +968,15 @@ def check_dialogue_cadence(
                 "code": "R04",
                 "line": 0,
                 "message": (
-                    f"动作/对白节奏相对参考原场明显偏胖（{'；'.join(drifts)}）——"
-                    "请回查是否丢掉了参考原场的短切表现手法（事实与逻辑不减，拆回短句交锋与一镜一动即可）。"
+                    f"动作/对白节奏与参考原场有差异（{'；'.join(drifts)}），可对照情绪转折的位置。"
                 ),
             })
     elif (not ref_m or ref_m["spoken"]["count"] < 10) and sp["count"] >= 15:
         # D01c fallback batch cadence check when no reference is supplied
-        batch_flags: list[str] = []
         if sp["avg"] > 40.0:
-            batch_flags.append(f"口播均字 {sp['avg']} > 40")
-        if sp["le15_pct"] < 20.0:
-            batch_flags.append(f"≤15字短句占比仅 {sp['le15_pct']}%（<20%）")
-        if batch_flags:
             issues.append({
-                "severity": "WARN",
-                "code": "D01",
-                "line": 0,
-                "message": (
-                    f"本批整体对白偏长（{'；'.join(batch_flags)}），建议复核是否缺少短促快刀句与来回拆段。"
-                ),
+                "severity": "WARN", "code": "D01", "line": 0,
+                "message": f"本批口播均字 {sp['avg']} > 40，可回看长段是否影响情绪推进。",
             })
 
     if target_m.get("action_count", 0) >= 10 and target_m["action_avg"] > 60.0:
@@ -968,13 +984,29 @@ def check_dialogue_cadence(
             "severity": "WARN",
             "code": "D02",
             "line": 0,
-            "message": f"本批 `△` 画面动作行整体偏臃肿（均字 {target_m['action_avg']} > 60），建议按一镜一动拆分多镜堆砌段落。",
+            "message": f"本批 `△` 动作行均字 {target_m['action_avg']} > 60，可回看画面是否清楚。",
         })
 
     cadence_meta: dict[str, Any] = {"target": target_m}
     if ref_m and ref_m["spoken"]["count"] > 0:
         cadence_meta["reference"] = ref_m
     return issues, cadence_meta
+
+
+def has_record_content(text: str) -> bool:
+    """Ignore Markdown scaffolding while accepting even a single written finding."""
+    lines = re.sub(r"<!--.*?-->", "", text, flags=re.S).splitlines()
+    for idx, raw in enumerate(lines):
+        line = raw.strip()
+        if line.startswith("#") or line.endswith(("：", ":")):
+            continue
+        if "|" in line and idx + 1 < len(lines) and re.fullmatch(r"[|:\s-]+", lines[idx + 1]):
+            continue  # Markdown table header
+        for cell in line.strip("|").split("|"):
+            value = cell.strip(" \t*-[]")
+            if value not in {"待填", "待填写", "待补", "TODO"} and any(ch.isalpha() for ch in value):
+                return True
+    return False
 
 
 def check_mapping_file(
@@ -985,7 +1017,7 @@ def check_mapping_file(
 ) -> list[dict[str, Any]]:
     """R05: Check that 写作对应 exists, has core columns, and post-write landing is filled."""
     issues: list[dict[str, Any]] = []
-    if not mapping_path.exists():
+    if not mapping_path.is_file():
         issues.append({
             "severity": "FAIL",
             "code": "R05",
@@ -995,29 +1027,29 @@ def check_mapping_file(
         return issues
 
     text = mapping_path.read_text(encoding="utf-8-sig").strip()
-    if len(text) < 40:
+    if not has_record_content(text):
         issues.append({
             "severity": "FAIL",
             "code": "R05",
             "line": 1,
-            "message": f"写作对应文件过短或为空：`{mapping_path}`。",
+            "message": f"写作对应文件缺少记录正文：`{mapping_path}`。",
         })
         return issues
 
-    if "合理化" not in text and "拟实现" not in text and "新事件" not in text:
+    if not any(k in text for k in ("合理化", "拟实现", "新事件", "新剧落法", "新剧依据", "本剧依据")):
         issues.append({
             "severity": "WARN",
             "code": "R05",
             "line": 1,
-            "message": "写作对应文件未见「合理化设计/拟实现」栏目，请确认已完成拿过来时的本土合理化转译。",
+            "message": "写作对应未识别到本剧如何承接这一拍的记录，请核对已有内容。",
         })
 
-    if not any(k in text for k in ("表现手法", "动作与对白", "动作对白", "演法", "拆句", "短句", "实物")):
+    if not any(k in text for k in ("表现手法", "动作与对白", "动作对白", "演法", "拆句", "短句", "实物", "筋")):
         issues.append({
             "severity": "WARN",
             "code": "R05",
             "line": 1,
-            "message": "写作对应文件未见「原场动作与对白表现手法（筋）」提取与落法记录，建议按『骨同·筋同·肉异』补明实物替台词与短句拆回合手法。",
+            "message": "写作对应未识别到原场表现手法栏目，可回看记录是否已写明原场如何推动情绪。",
         })
 
     if "写后" not in text and "实际落点" not in text and "纠偏" not in text:
@@ -1058,7 +1090,7 @@ def check_mapping_file(
                         "severity": "WARN",
                         "code": "R05",
                         "line": idx,
-                        "message": f"写作对应「去壳骨架」栏仍残留参考剧专名：{'、'.join(sorted(leaked))}，建议用中性骨架语言抽象。",
+                        "message": f"写作对应「去壳骨架」栏含参考专名：{'、'.join(sorted(leaked))}，供回读。",
                     })
                     break
 
@@ -1080,13 +1112,26 @@ def parse_range_arg(range_str: str) -> tuple[int, int]:
     return start, end
 
 
-def expected_five_scene_groups(start: int, end: int) -> list[tuple[int, int]]:
-    groups: list[tuple[int, int]] = []
-    cur = start
-    while cur <= end:
-        grp_end = min(cur + 4, end)
-        groups.append((cur, grp_end))
-        cur = grp_end + 1
+def summary_ranges(directory: Path) -> list[tuple[int, int, Path]]:
+    """Read actual summary ranges, including previously extended tail groups."""
+    groups = []
+    if directory.is_dir():
+        for path in sorted(directory.iterdir()):
+            if not path.is_file():
+                continue
+            pair = re.search(r"(?<!\d)(\d+)\s*场?\s*[-－—~至_]\s*第?\s*(\d+)(?!\d)", path.stem)
+            if pair:
+                first, last = map(int, pair.groups())
+            else:
+                single = re.search(r"第?(\d+)场", path.stem)
+                if not single and path.stem.isdigit():
+                    first = last = int(path.stem)
+                elif single:
+                    first = last = int(single[1])
+                else:
+                    continue
+            if 0 < first <= last < first + 5:
+                groups.append((first, last, path))
     return groups
 
 
@@ -1116,6 +1161,7 @@ def verify_handoff(
     range_str: str,
     mode: str | None,
     explicit_script: Path | None,
+    *, previous: ParsedScript | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     issues: list[dict[str, Any]] = []
     start, end = parse_range_arg(range_str)
@@ -1150,7 +1196,7 @@ def verify_handoff(
         meta["checked_files"]["script"] = str(script_file)
         parsed = parse_script_text(script_file.read_text(encoding="utf-8-sig"), str(script_file))
         issues.extend(check_g01_structure(parsed))
-        issues.extend(check_g02_continuity(parsed, expected_count, None))
+        issues.extend(check_g02_continuity(parsed, expected_count, previous))
 
     ver_docs = project_dir / "稿件资料" / version
 
@@ -1166,32 +1212,35 @@ def verify_handoff(
     else:
         meta["checked_files"]["check_record"] = str(check_rec)
         rec_text = check_rec.read_text(encoding="utf-8-sig").strip()
-        if len(rec_text) < 30:
+        if not has_record_content(rec_text):
             issues.append({
                 "severity": "FAIL",
                 "code": "H02",
                 "line": 0,
-                "message": f"检查记录文件内容过空：`{check_rec}`",
+                "message": f"检查记录文件缺少记录正文：`{check_rec}`",
             })
 
     # 3. Five-scene summaries in 稿件资料/<version>/五场概括/
     five_dir = ver_docs / "五场概括"
-    missing_groups: list[str] = []
-    found_groups: list[str] = []
-    for gs, ge in expected_five_scene_groups(start, end):
-        gf = find_range_file(five_dir, gs, ge)
-        if gf is None:
-            missing_groups.append(f"{gs:03d}-{ge:03d}")
-        else:
-            found_groups.append(gf.name)
-    meta["checked_files"]["five_scene_summaries"] = found_groups
-    if missing_groups:
+    groups = summary_ranges(five_dir)
+    found_groups = []
+    cursor = start
+    while cursor <= end:
+        covering = [group for group in groups if group[0] <= cursor <= group[1]]
+        if len(covering) == 1:
+            first, last, path = covering[0]
+            overlaps = any(other_path != path and other_start <= last and first <= other_end
+                           for other_start, other_end, other_path in groups)
+            if not overlaps and (last >= end or last == first + 4):
+                found_groups.append(path.name)
+                cursor = last + 1
+                continue
         issues.append({
-            "severity": "FAIL",
-            "code": "H03",
-            "line": 0,
-            "message": f"`稿件资料/{version}/五场概括/` 缺失以下分组文件：{', '.join(missing_groups)}",
+            "severity": "FAIL", "code": "H03", "line": 0,
+            "message": f"五场概括在第 {cursor} 场缺组、重叠或中途截断，请核对该处的分组范围。",
         })
+        break
+    meta["checked_files"]["five_scene_summaries"] = found_groups
 
     # 4. Batch handoff in 稿件资料/<version>/批次交接/
     handoff_file = find_range_file(ver_docs / "批次交接", start, end)
@@ -1394,7 +1443,7 @@ def run_self_test() -> int:
     recreation_leak_copy = """第1集
 1-1 夜 内 侯府正堂
 人物：谢凛、林昭
-△陆景琛的旧名字漏进来了，谢凛站起身。
+△陆景琛推开窗，谢凛站起身。
 谢凛：林昭，你拿着这五十万滚出京城，以后别再纠缠陆家半步。
 """
     recreation_wash = """第1集
@@ -1412,10 +1461,11 @@ def run_self_test() -> int:
     p_ref_a = parse_script_text(ref_a, "ref_a.md", is_reference=True)
     p_ref_b = parse_script_text(ref_b, "ref_b.txt", is_reference=True)
 
-    i_leak = check_reference_gates(parse_script_text(recreation_leak_copy, "t1.txt"), [p_ref_a], {}, set())
+    signature_spec = {"signature_lines": ["你拿着这五十万滚出京城，以后别再纠缠陆家半步"]}
+    i_leak = check_reference_gates(parse_script_text(recreation_leak_copy, "t1.txt"), [p_ref_a], signature_spec, set())
     assert_case(
         "5. 复刻参考人名泄漏(R01) + 原句照抄(R02) 均应拦截",
-        any(x["code"] == "R01" for x in i_leak) and any(x["code"] == "R02" for x in i_leak),
+        {x["code"] for x in i_leak if x["severity"] == "FAIL"} == {"R01", "R02"},
         str(i_leak),
     )
 
@@ -1443,13 +1493,14 @@ def run_self_test() -> int:
     fusion_bad = """第1集
 1-1 夜 内 侯府正堂
 人物：谢凛、林昭
-△顾寒舟这个乙剧人名漏进来了。
+△顾寒舟把账册摔到谢凛面前。
 谢凛：账册里的三笔亏空，今天不交代清楚谁也别想迈出大门！
 """
-    i_fus = check_reference_gates(parse_script_text(fusion_bad, "f.txt"), [p_ref_a, p_ref_b], {}, set())
+    i_fus = check_reference_gates(parse_script_text(fusion_bad, "f.txt"), [p_ref_a, p_ref_b],
+                                  {"signature_lines": ["账册里的三笔亏空，今天不交代清楚谁也别想迈出大门"]}, set())
     assert_case(
         "9. 多剧融合(>=2参考)自动升级为 F01/F02 联合拦截",
-        any(x["code"] == "F01" for x in i_fus) and any(x["code"] == "F02" for x in i_fus),
+        {x["code"] for x in i_fus if x["severity"] == "FAIL"} == {"F01", "F02"},
         str(i_fus),
     )
 
@@ -1514,6 +1565,85 @@ def run_self_test() -> int:
             sum(1 for x in r5_issues if x["code"] == "R05" and x["severity"] == "WARN") >= 2,
             str(r5_issues),
         )
+
+        docs = proj / "稿件资料" / "v1"
+        record = docs / "检查记录" / "第001-002场.md"
+        for label, mapping, review, empty in (
+            ("短实录", "骨：逼签。筋：撕纸。合理化：欠条抵租。写后：撕欠条。", "钥匙仍在阿禾手里。", False),
+            ("空表和标题", "| 目标 | 写后 |\n|---|---|\n|  |  |", "# 检查记录\n" + "。" * 40, True),
+            ("空白", " \n", "", True),
+        ):
+            bad_map.write_text(mapping, encoding="utf-8")
+            record.write_text(review, encoding="utf-8")
+            mapping_issues = check_mapping_file(bad_map, [], {}, set())
+            handoff_issues, _ = verify_handoff(proj, "v1", "1-2", "recreation", None)
+            assert_case("R05/H02 " + label,
+                        any(i["severity"] == "FAIL" for i in mapping_issues) == empty
+                        and any(i["code"] == "H02" for i in handoff_issues) == empty)
+
+        from contextlib import redirect_stderr, redirect_stdout
+        from io import StringIO
+
+        def cli(*args: str) -> tuple[int, list[str]]:
+            output = StringIO()
+            with redirect_stdout(output):
+                status = main([*args, "--json"])
+            return status, [issue["code"] for issue in json.loads(output.getvalue())["issues"]
+                            if issue["severity"] == "FAIL"]
+
+        current = proj / "正文" / "v1" / "第004-005场.txt"
+        standard = "第004场 日 内 店铺\n人物：阿禾\n△阿禾推门。\n阿禾：有人吗？\n第005场 夜 外 门口\n人物：阿禾\n△门开了。\n"
+        prev = proj / "正文" / "v1" / "第003场.txt"
+        prev_text = "第003场 夜 外 店门\n人物：阿禾\n△灯灭了。\n"
+        for folder in ("检查记录", "批次交接", "写作对应"):
+            (docs / folder / "第004-005场.md").write_text("阿禾已进店。", encoding="utf-8")
+        summaries = docs / "五场概括"
+        (summaries / "第001-002场.md").rename(summaries / "第001-005场.md")
+        handoff = ["--verify-handoff", "--project", str(proj), "--version", "v1", "--range", "4-5",
+                   "--mode", "recreation"]
+        for tag_line in ("【动作】阿禾抬头。", "【画面】店门开了。", "【对话】阿禾：进来。"):
+            current.write_text(standard + tag_line, encoding="utf-8")
+            assert_case("G01 正文、独立和联合核销均拦 " + tag_line,
+                        all(cli(*args) == (1, ["G01"]) for args in
+                            ([str(current)], handoff, [str(current), *handoff])))
+            current.write_text(standard, encoding="utf-8")
+            prev.write_text(prev_text + tag_line, encoding="utf-8")
+            assert_case("G01 三种入口均检查 --prev " + tag_line,
+                        all(cli(*args, "--prev", str(prev)) == (1, ["G01"]) for args in
+                            ([str(current)], handoff, [str(current), *handoff])))
+        prev.write_text(prev_text + "阿禾 VO：灯灭了。", encoding="utf-8")
+        assert_case("--prev 不重审无关历史格式，正式正文及交付通过",
+                    cli(str(current), *handoff, "--prev", str(prev)) == (0, []))
+        with redirect_stderr(StringIO()):
+            try:
+                cli(str(current), "--allow-tagged-format")
+            except SystemExit as error:
+                assert_case("已废弃的标签开关返回用法错误", error.code == 2)
+            else:
+                assert_case("已废弃的标签开关返回用法错误", False)
+        assert_case("H03 新批 4-5 复用 1-5 文件；回查 1-2 也能使用已扩展尾组",
+                    "H03" not in cli(*handoff, "--range", "1-2")[1])
+        prev.write_text(prev.read_text(encoding="utf-8").replace("003", "002"), encoding="utf-8")
+        assert_case("CLI 正式格式仍拦跨批断号", cli(str(current), "--prev", str(prev)) == (1, ["G02"]))
+        assert_case("CLI 联合核销仍检查交付范围场数",
+                    "G02" in cli(str(current), *handoff, "--range", "4-6")[1])
+        (summaries / "第006-009场.md").write_text("阿禾离开。", encoding="utf-8")
+        assert_case("H03 跨两个分组核销", "H03" not in cli(*handoff, "--range", "4-9")[1])
+        (summaries / "第006-009场.md").rename(summaries / "第007-009场.md")
+        assert_case("H03 中间缺第六场仍拦", "H03" in cli(*handoff, "--range", "4-9")[1])
+        (summaries / "第001-005场.md").rename(summaries / "第001-020场.md")
+        assert_case("H03 超宽概括不能充当五场概括", "H03" in cli(*handoff)[1])
+
+        plan = proj / "方案.md"
+        plan.write_text("<!-- GATE-SPEC:BEGIN -->\nsignature_lines: 空箱子，赎人命。\n"
+                        "signature_lines: 不见印，不开仓。\n<!-- GATE-SPEC:END -->", encoding="utf-8")
+        reference = proj / "原剧.txt"
+        reference.write_text("第001场 夜 内 柜台\n人物：店主\n店主：空箱子，赎人命。", encoding="utf-8")
+        current.write_text("第004场 日 内 店铺\n人物：阿禾\n阿禾：空箱子，赎人命。", encoding="utf-8")
+        assert_case("CLI 方案标志性短句硬拦，显式保留可放行", cli(
+            str(current), "--ref", str(reference), "--plan", str(plan)) == (1, ["R02"])
+            and cli(str(current), "--ref", str(reference), "--plan", str(plan),
+                    "--retain", "空箱子，赎人命。") == (0, []))
 
     # Dialogue cadence tests (D01 / R04)
     fast_ref_text = "\n".join([
@@ -1619,6 +1749,55 @@ def run_self_test() -> int:
         str(i_d02),
     )
 
+    def scene(body: str, cast: str = "阿禾") -> ParsedScript:
+        return parse_script_text(f"第001场 夜 内 店铺\n人物：{cast}\n{body}")
+
+    ref_name = scene("平安：开门。", "平安")
+    greeting = scene("△阿禾贴上写着『四季平安』的春联。")
+    cast_leak = scene("平安：把门打开。", "平安")
+    assert_case("R01 普通词在道具中通过，旧角色出场与署名分别拦截",
+                not check_reference_gates(greeting, [ref_name], {}, set())
+                and [i["severity"] for i in check_reference_gates(cast_leak, [ref_name], {}, set())] == ["FAIL", "FAIL"])
+    explicit = {"source_entities": ["平安"]}
+    assert_case("R01 显式禁入词优先；批准角色及保留项可用",
+                any(i["code"] == "R01" and i["severity"] == "FAIL"
+                    for i in check_reference_gates(greeting, [ref_name], explicit, set()))
+                and not check_reference_gates(cast_leak, [ref_name], {**explicit, "characters": ["平安"]}, set())
+                and not check_reference_gates(cast_leak, [ref_name], explicit, {"平安"}))
+
+    phrase = "您拨打的电话暂时无法接通"
+    line_a = "柜台下面那把铜钥匙昨晚被人调了包"
+    line_b = "门槛底下压着的那张收条刚少了一角"
+
+    def copy_hits(target: list[str], original: list[str], retained: set[str] | None = None) -> list[str]:
+        tgt = scene("\n".join("阿禾：" + s for s in target))
+        ref = scene("\n".join("店主：" + s for s in original), "店主")
+        return [i["severity"] for i in check_reference_gates(tgt, [ref], {}, retained or set())]
+
+    assert_case("R02 固定播报通过，单处原句相似只提示",
+                copy_hits([phrase], [phrase]) == [] and copy_hits([line_a], [line_a]) == ["WARN"])
+    assert_case("R02 同原场同序连续两处独立照搬硬拦，反序/隔行/重复同句只提示",
+                copy_hits([line_a, line_b], [line_a, line_b]) == ["WARN", "FAIL"]
+                and copy_hits([line_b, line_a], [line_a, line_b]) == ["WARN", "WARN"]
+                and copy_hits([line_a, "什么？", line_b], [line_a, line_b]) == ["WARN", "WARN"]
+                and copy_hits([line_a, line_a], [line_a, line_a]) == ["WARN", "WARN"])
+    assert_case("R02 同行的播报与保留项仅豁免该片段，后续照搬仍计入",
+                copy_hits([phrase + line_a, "请留步" + line_b], [phrase + line_a, "请留步" + line_b],
+                          {"请留步"}) == ["WARN", "FAIL"])
+    assert_case("G01 道具及真实口播可提省略，独立省略说明仍拦截",
+                not check_g01_structure(scene("△阿禾圈出合同上“此处省略三行”的批注。\n阿禾：其余同理。"))
+                and all(any(i["code"] == "G01" for i in check_g01_structure(scene(marker)))
+                        for marker in ("△（此处省略三行）", "阿禾：【省略若干句】", "（以下略）")))
+    long_turn = "话" * 65
+    for label, body, expected in (
+        ("动作打断", f"阿禾：{long_turn}\n△阿禾转身。\n阿禾：{long_turn}", False),
+        ("换人接话", f"阿禾：{long_turn}\n阿宝：{long_turn}", False),
+        ("同人连说", f"阿禾：{long_turn}\n阿禾：{long_turn}", True),
+        ("十五句十六字", "\n".join(["阿禾：" + "话" * 16] * 15), False),
+    ):
+        cadence, _ = check_dialogue_cadence(scene(body), [])
+        assert_case("D01 " + label, any(i["code"] == "D01" for i in cadence) == expected)
+
     failed = 0
     for name, ok, detail in results:
         badge = "[PASS]" if ok else "[FAIL]"
@@ -1636,14 +1815,14 @@ def run_self_test() -> int:
 # ---------------------------------------------------------------------------
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     if hasattr(sys.stderr, "reconfigure"):
         sys.stderr.reconfigure(encoding="utf-8")
 
     parser = argparse.ArgumentParser(
-        description="微短剧/漫剧写作批次轻量机检与 Gate 3 落盘契约核销（零误伤短剧节奏）。"
+        description="微短剧/漫剧写作批次机检与 Gate 3 落盘核销。"
     )
     parser.add_argument("script", nargs="?", help="待检纯净剧本路径（如 正文/v1/第001-020场.txt）")
     parser.add_argument("--expected-scenes", type=int, default=None, help="本批预期场数（校验 G02）")
@@ -1653,14 +1832,14 @@ def main() -> int:
         default=None,
         help="写作模式（用于条件激活相应闸门）",
     )
-    parser.add_argument("--prev", default=None, help="上一批正文路径（校验跨批编号连续）")
+    parser.add_argument("--prev", default=None, help="上一批正文路径（校验跨批编号，并报告上批使用的【动作】【画面】【对话】行标签）")
     parser.add_argument(
         "--ref",
         action="append",
         default=[],
         help="参考剧对应原场/精拆稿路径（可重复传多个；>=2 自动激活 F01/F02 融合联合校验）",
     )
-    parser.add_argument("--plan", default=None, help="创作方案路径（可选读取 <!-- GATE-SPEC --> 中的保留项与参考专名）")
+    parser.add_argument("--plan", default=None, help="创作方案路径（GATE-SPEC 支持角色、参考专名、保留项和可重复的 signature_lines: 标志性原句）")
     parser.add_argument("--mapping", default=None, help="写作对应路径（可选校验 R05 存在性与去壳/回填）")
     parser.add_argument("--retain", action="append", default=[], help="用户明确指定的保留项（可重复传，自动豁免 R01/R02/R03）")
 
@@ -1672,7 +1851,7 @@ def main() -> int:
 
     parser.add_argument("--json", action="store_true", help="输出 JSON 格式报告")
     parser.add_argument("--self-test", action="store_true", help="运行内置回归自测")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     if args.self_test:
         return run_self_test()
@@ -1683,6 +1862,18 @@ def main() -> int:
     issues: list[dict[str, Any]] = []
     payload: dict[str, Any] = {}
 
+    prev_parsed = None
+    if args.prev:
+        prev_path = Path(args.prev)
+        if not prev_path.is_file():
+            print(f"[ERROR] 上批文件不存在：{prev_path}", file=sys.stderr)
+            return 2
+        prev_parsed = parse_script_text(prev_path.read_text(encoding="utf-8-sig"), str(prev_path))
+        for issue in prev_parsed.issues:
+            if "tag" in issue:
+                issues.append({**issue, "path": str(prev_path),
+                               "message": f"上批 `{prev_path.name}`：{issue['message']}"})
+
     if args.script:
         script_path = Path(args.script)
         if not script_path.is_file():
@@ -1690,13 +1881,6 @@ def main() -> int:
             return 2
 
         parsed = parse_script_text(script_path.read_text(encoding="utf-8-sig"), str(script_path))
-        prev_parsed = None
-        if args.prev:
-            prev_path = Path(args.prev)
-            if not prev_path.is_file():
-                print(f"[ERROR] 上批文件不存在：{prev_path}", file=sys.stderr)
-                return 2
-            prev_parsed = parse_script_text(prev_path.read_text(encoding="utf-8-sig"), str(prev_path))
 
         spec = parse_gate_spec(Path(args.plan)) if args.plan else {"characters": [], "source_entities": [], "retained_terms": []}
         retained = set(spec.get("retained_terms", [])) | {t.strip() for t in args.retain if t.strip()}
@@ -1739,13 +1923,14 @@ def main() -> int:
                 args.scene_range,
                 args.mode,
                 Path(args.script) if args.script else None,
+                previous=prev_parsed,
             )
         except ValueError as exc:
             print(f"[ERROR] {exc}", file=sys.stderr)
             return 2
-        # Avoid duplicating G01/G02 if args.script already checked the exact same file
+        # The handoff range also supplies an expected count for the same script.
         if args.script:
-            h_issues = [x for x in h_issues if x["code"].startswith("H")]
+            h_issues = [x for x in h_issues if x not in issues]
         issues.extend(h_issues)
         payload["handoff"] = h_meta
 
