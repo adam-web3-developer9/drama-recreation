@@ -12,7 +12,7 @@ Checks:
              (scene headers, character lists, no spoken dialogue inside △ lines,
              no invalid speakers or bare VO/OS, no leaked breakdown/meta tags,
              no empty scenes or lazy omission placeholders).
-  G02 [FAIL] Scene count & numbering continuity (both `1-1` ep-scene and
+  G02 [FAIL] Episode coverage and within-episode continuity (both `1-1` ep-scene and
              `第001场` sequential numbering, plus optional `--prev` continuity).
   R01/F01 [FAIL] Character use of inferred reference names or an explicitly
                  forbidden source term, respecting target names and retained terms.
@@ -27,6 +27,7 @@ Checks:
   D01 [WARN] Anti-monologue-packing radar (flags >=85-char spoken / >=110-char OS
              lines and adjacent >=65-char lines by the same speaker; advisory only).
   R05 [FAIL/WARN] Recreation/fusion mapping presence & skeleton/post-write check.
+  E01/E02 Episode pairing & capacity signals (semantic review still required).
   H01..H06 [FAIL/WARN] Gate 3 `--verify-handoff` artifact & index completeness.
 
 Exit codes:
@@ -213,7 +214,9 @@ def parse_script_text(content: str, path_label: str = "<memory>", *, is_referenc
         if is_reference and stripped.startswith(">"):
             continue
         if is_reference and stripped.startswith("# ") and not stripped.startswith("## "):
-            continue
+            stripped = stripped[2:].strip()
+            if not RE_EP_HEADER.match(stripped):
+                continue
 
         # Check meta/annotation pollution in target scripts (G01)
         if not is_reference:
@@ -248,6 +251,7 @@ def parse_script_text(content: str, path_label: str = "<memory>", *, is_referenc
 
         m_ep = RE_EP_HEADER.match(stripped)
         if m_ep:
+            current_scene = None
             current_ep = int(m_ep.group(1))
             parsed.ep_headers.append((line_no, current_ep))
             in_body = True
@@ -318,6 +322,9 @@ def parse_script_text(content: str, path_label: str = "<memory>", *, is_referenc
             continue
 
         if current_scene is None:
+            if not is_reference and in_body:
+                parsed.issues.append(dict(severity="FAIL", code="G01", line=line_no,
+                                          message="集头后先写场头，不得遗漏集首动作或对白。"))
             continue
 
         # Character list immediately following scene header
@@ -675,13 +682,13 @@ def check_reference_gates(
     ref_docs: list[ParsedScript],
     spec: dict[str, list[str]],
     retained_terms: set[str],
+    *, is_fusion: bool = False,
 ) -> list[dict[str, Any]]:
     """Run R01/F01 (entity leak), R02/F02 (literal copy), and R03 (desensitized wash-copy radar)."""
     issues: list[dict[str, Any]] = []
     if not ref_docs and not spec.get("source_entities"):
         return issues
 
-    is_fusion = len(ref_docs) >= 2
     code_entity = "F01" if is_fusion else "R01"
     code_copy = "F02" if is_fusion else "R02"
 
@@ -1102,57 +1109,140 @@ def check_mapping_file(
 # ---------------------------------------------------------------------------
 
 
+def episode_checks(doc: ParsedScript, expected: int | None = None,
+                   start: int | None = None, previous: ParsedScript | None = None) -> list[dict[str, Any]]:
+    """Require one ordered, nonempty block of numbered scenes per explicit episode."""
+    issues = check_g02_continuity(doc, None, None)
+
+    def fail(message: str, line: int = 1) -> None:
+        issues.append({"severity": "FAIL", "code": "G02", "line": line, "message": message})
+
+    ids = [ep for _, ep in doc.ep_headers]
+    if not ids:
+        fail("缺少独立的第N集集头，不能从场数推算集数。")
+        return issues
+    first = start if start is not None else ids[0]
+    if first < 1 or any(ep != first + i for i, ep in enumerate(ids)):
+        fail(f"集号应从第{first}集连续递增，实际为 {ids}。")
+    if expected is not None and len(ids) != expected:
+        fail(f"预期 {expected} 集，实际 {len(ids)} 集。")
+    if len(ids) > 5:
+        fail("每批最多 5 集，须在完整集末分批。")
+    if previous is not None:
+        if not previous.ep_headers or not previous.scenes or previous.scenes[-1].ep_num != previous.ep_headers[-1][1]:
+            fail("上批缺少可核实的末集，先核对分集边界。")
+        elif ids[0] != previous.ep_headers[-1][1] + 1:
+            fail(f"上批止于第{previous.ep_headers[-1][1]}集，本批却从第{ids[0]}集开始。")
+    first_scenes = {}
+    for sc in doc.scenes:
+        if sc.numbering_mode != 'ep-scene' or sc.ep_header_num is None:
+            fail("每场必须位于所属集头后，使用集-场编号。", sc.raw_line)
+        first_scenes.setdefault(sc.ep_num, sc)
+    for line, ep in doc.ep_headers:
+        scene = first_scenes.get(ep)
+        if not scene or scene.raw_line <= line or scene.scene_num != 1:
+            fail(f"第{ep}集为空或未从 {ep}-1 开始。", line)
+    return issues
+
+
+def episode_stats(doc: ParsedScript) -> list[dict[str, int]]:
+    rows = {ep: dict(episode=ep, scenes=0, actions=0, dialogue=0, chars=0) for _, ep in doc.ep_headers}
+    for scene in doc.scenes:
+        if scene.ep_num not in rows:
+            continue
+        row = rows[scene.ep_num]
+        row['scenes'] += 1
+        for line in scene.lines:
+            if line.kind == 'action':
+                row['actions'] += 1
+            elif line.kind == 'dialogue':
+                row['dialogue'] += 1
+                row['chars'] += sum(ch.isalnum() for ch in RE_INLINE_PAREN.sub('', line.text))
+    return list(rows.values())
+
+
+def check_pairs(target: list[dict[str, int]], sources: list[ParsedScript],
+                ref_start: int | None) -> tuple[list[dict[str, Any]], list[dict[str, int]]]:
+    issues = []
+    refs = []
+    for source in sources:
+        # Each --ref is a whole episode or an ordered multi-episode excerpt of the same drama.
+        for error in episode_checks(source) + check_g01_structure(source):
+            issues.append({**error, 'code': 'E01', 'message': f"主案例 {source.path}：{error['message']}"})
+        refs.extend(episode_stats(source))
+    first = ref_start if ref_start is not None else (target[0]['episode'] if target else 1)
+    actual = [row['episode'] for row in refs]
+    if not refs or actual != list(range(first, first + len(target))):
+        issues.append(dict(severity='FAIL', code='E01', line=0,
+                           message=f'主案例应从第{first}集起逐集对应 {len(target)} 集，实际 {actual}；检查缺集、重复、错序或错位。'))
+    elif not issues:
+        for new, old in zip(target, refs):
+            # Advisory only: silent scenes, pauses and a change of staging can justify a large delta.
+            a, b = new['chars'], old['chars']
+            if abs(a - b) >= 30 and abs(a - b) > b * 0.30:
+                issues.append(dict(severity='WARN', code='E02', line=0,
+                                   message=f"第{new['episode']}集对白量 {a} 字，原第{old['episode']}集 {b} 字，回读交锋与停顿，不按字数填戏。"))
+    return issues, [] if any(i["severity"] == "FAIL" for i in issues) else refs
+
+
+def check_episode_mapping(path: Path, episodes: list[int], ref_start: int | None) -> list[dict[str, Any]]:
+    """Validate the actual per-episode rows, not just a Markdown heading."""
+    rows = []
+    keys = ('新集', '原集', '写后实际落点')
+    indices = None
+    for raw in path.read_text(encoding='utf-8-sig').splitlines():
+        if not raw.strip().startswith('|'):
+            indices = None
+            continue
+        cells = [c.strip().strip('`*') for c in raw.strip().strip('|').split('|')]
+        if all(k in cells for k in keys):
+            indices = [cells.index(k) for k in keys]
+        elif indices and not re.fullmatch(r'[|:\s-]+', raw):
+            if max(indices) >= len(cells):
+                return [dict(severity='FAIL', code='R05', line=0, message=f'{path.name}：逐集表缺列。')]
+            new, old, landing = [cells[i] for i in indices]
+            pair = [re.fullmatch(r'(?:第\s*\d+\s*集|\d+)', x) for x in (new, old)]
+            if (not all(pair) or not has_record_content(landing)
+                    or landing.strip('。') in ('待回填', '待写', '待核', '已对齐', '已落实', '同上', '待定')):
+                return [dict(severity='FAIL', code='R05', line=0, message=f'{path.name}：集号或写后实际落点缺失：{raw}')]
+            rows.append(tuple(int(x.strip('第集')) for x in (new, old)))
+    first = ref_start if ref_start is not None else (episodes[0] if episodes else 1)
+    if not rows or rows != [(ep, first + i) for i, ep in enumerate(episodes)]:
+        return [dict(severity='FAIL', code='R05', line=0,
+                     message=f'{path.name} 需逐集一行（新集、原集、写后实际落点），核对集号、顺序及遗漏。')]
+    return []
+
+
 def parse_range_arg(range_str: str) -> tuple[int, int]:
     m = re.fullmatch(r"\s*0*(\d+)\s*[-－—~至]\s*0*(\d+)\s*", range_str)
     if not m:
-        raise ValueError(f"无效的范围格式 `{range_str}`，应类似 `1-20` 或 `021-040`。")
+        raise ValueError(f"无效的范围格式 `{range_str}`，应类似 `1-5` 或 `006-010`。")
     start, end = int(m.group(1)), int(m.group(2))
     if start <= 0 or end < start:
         raise ValueError(f"无效的范围起止：`{start}-{end}`。")
     return start, end
 
 
-def summary_ranges(directory: Path) -> list[tuple[int, int, Path]]:
-    """Read actual summary ranges, including previously extended tail groups."""
+def file_range(path: Path, unit: str) -> tuple[int, int] | None:
+    match = re.fullmatch(rf'第?(\d+)(?:{unit}?\s*[-－—~至_]\s*第?(\d+))?{unit}', path.stem)
+    if not match:
+        return None
+    return int(match[1]), int(match[2] or match[1])
+
+
+def summary_ranges(directory: Path, unit: str) -> list[tuple[int, int, Path]]:
     groups = []
-    if directory.is_dir():
-        for path in sorted(directory.iterdir()):
-            if not path.is_file():
-                continue
-            pair = re.search(r"(?<!\d)(\d+)\s*场?\s*[-－—~至_]\s*第?\s*(\d+)(?!\d)", path.stem)
-            if pair:
-                first, last = map(int, pair.groups())
-            else:
-                single = re.search(r"第?(\d+)场", path.stem)
-                if not single and path.stem.isdigit():
-                    first = last = int(path.stem)
-                elif single:
-                    first = last = int(single[1])
-                else:
-                    continue
-            if 0 < first <= last < first + 5:
-                groups.append((first, last, path))
+    for path in sorted(directory.glob('*.md')):
+        pair = file_range(path, unit)
+        if pair and path.is_file() and 0 < pair[0] <= pair[1] < pair[0] + 5:
+            groups.append((*pair, path))
     return groups
 
 
-def file_matches_range(filename: str, start: int, end: int) -> bool:
-    nums = [int(n) for n in re.findall(r"\d+", filename)]
-    if len(nums) >= 2:
-        for i in range(len(nums) - 1):
-            if nums[i] == start and nums[i + 1] == end:
-                return True
-    if start == end and nums and nums[-1] == start:
-        return True
-    return False
-
-
-def find_range_file(directory: Path, start: int, end: int) -> Path | None:
-    if not directory.is_dir():
-        return None
-    for p in sorted(directory.iterdir()):
-        if p.is_file() and file_matches_range(p.name, start, end):
-            return p
-    return None
+def find_range_file(directory: Path, start: int, end: int, unit: str) -> Path | None:
+    candidates = [p for p in directory.glob('*') if p.is_file() and p.suffix in ('.txt', '.md')
+                  and file_range(p, unit) == (start, end)]
+    return candidates[0] if len(candidates) == 1 else None
 
 
 def verify_handoff(
@@ -1161,16 +1251,18 @@ def verify_handoff(
     range_str: str,
     mode: str | None,
     explicit_script: Path | None,
-    *, previous: ParsedScript | None = None,
+    *, previous: ParsedScript | None = None, legacy: bool = False, ref_start: int | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     issues: list[dict[str, Any]] = []
+    unit = "场" if legacy else "集"
     start, end = parse_range_arg(range_str)
     expected_count = end - start + 1
     meta: dict[str, Any] = {
         "project": str(project_dir),
         "version": version,
         "range": f"{start}-{end}",
-        "expected_scenes": expected_count,
+        "unit": unit,
+        ("expected_scenes" if legacy else "expected_episodes"): expected_count,
         "checked_files": {},
     }
 
@@ -1184,30 +1276,36 @@ def verify_handoff(
         return issues, meta
 
     # 1. Clean script file in 正文/<version>/
-    script_file = explicit_script or find_range_file(project_dir / "正文" / version, start, end)
+    script_file = explicit_script or find_range_file(project_dir / "正文" / version, start, end, unit)
     if script_file is None or not script_file.is_file():
         issues.append({
             "severity": "FAIL",
             "code": "H01",
             "line": 0,
-            "message": f"未在 `正文/{version}/` 找到覆盖 `{start}-{end}` 场的纯净正文文件。",
+            "message": f"未在 `正文/{version}/` 找到覆盖 `{start}-{end}` {unit}的纯净正文文件。",
         })
     else:
         meta["checked_files"]["script"] = str(script_file)
         parsed = parse_script_text(script_file.read_text(encoding="utf-8-sig"), str(script_file))
         issues.extend(check_g01_structure(parsed))
-        issues.extend(check_g02_continuity(parsed, expected_count, previous))
+        if legacy:
+            issues.extend(check_g02_continuity(parsed, expected_count, previous))
+        else:
+            issues.extend(episode_checks(parsed, expected_count, start, previous))
+            stored = find_range_file(project_dir / "正文" / version, start, end, unit)
+            if not stored or script_file.resolve() != stored.resolve():
+                issues.append(dict(severity="FAIL", code="H01", line=0, message="正文路径或文件名与该版本唯一集范围不符。"))
 
     ver_docs = project_dir / "稿件资料" / version
 
     # 2. Check record in 稿件资料/<version>/检查记录/
-    check_rec = find_range_file(ver_docs / "检查记录", start, end)
+    check_rec = find_range_file(ver_docs / "检查记录", start, end, unit)
     if check_rec is None:
         issues.append({
             "severity": "FAIL",
             "code": "H02",
             "line": 0,
-            "message": f"未在 `稿件资料/{version}/检查记录/` 找到对应 `{start}-{end}` 场的检查记录文件。",
+            "message": f"未在 `稿件资料/{version}/检查记录/` 找到对应 `{start}-{end}` {unit}的检查记录文件。",
         })
     else:
         meta["checked_files"]["check_record"] = str(check_rec)
@@ -1220,9 +1318,9 @@ def verify_handoff(
                 "message": f"检查记录文件缺少记录正文：`{check_rec}`",
             })
 
-    # 3. Five-scene summaries in 稿件资料/<version>/五场概括/
-    five_dir = ver_docs / "五场概括"
-    groups = summary_ranges(five_dir)
+    # 3. Five-episode summaries; a later batch may have extended a tail group.
+    five_dir = ver_docs / f"五{unit}概括"
+    groups = summary_ranges(five_dir, unit)
     found_groups = []
     cursor = start
     while cursor <= end:
@@ -1231,39 +1329,43 @@ def verify_handoff(
             first, last, path = covering[0]
             overlaps = any(other_path != path and other_start <= last and first <= other_end
                            for other_start, other_end, other_path in groups)
-            if not overlaps and (last >= end or last == first + 4):
+            if not overlaps and (last >= end or last == first + 4) and (legacy or has_record_content(path.read_text(encoding="utf-8-sig"))):
                 found_groups.append(path.name)
                 cursor = last + 1
                 continue
         issues.append({
             "severity": "FAIL", "code": "H03", "line": 0,
-            "message": f"五场概括在第 {cursor} 场缺组、重叠或中途截断，请核对该处的分组范围。",
+            "message": f"五{unit}概括在第 {cursor} {unit}缺组、空白、重叠或中途截断，请核对该处的分组范围。",
         })
         break
-    meta["checked_files"]["five_scene_summaries"] = found_groups
+    meta["checked_files"]["five_scene_summaries" if legacy else "five_episode_summaries"] = found_groups
 
     # 4. Batch handoff in 稿件资料/<version>/批次交接/
-    handoff_file = find_range_file(ver_docs / "批次交接", start, end)
+    handoff_file = find_range_file(ver_docs / "批次交接", start, end, unit)
     if handoff_file is None:
         issues.append({
             "severity": "FAIL",
             "code": "H04",
             "line": 0,
-            "message": f"未在 `稿件资料/{version}/批次交接/` 找到对应 `{start}-{end}` 场的交接文件。",
+            "message": f"未在 `稿件资料/{version}/批次交接/` 找到对应 `{start}-{end}` {unit}的交接文件。",
         })
     else:
         meta["checked_files"]["batch_handoff"] = str(handoff_file)
+        if not legacy and not has_record_content(handoff_file.read_text(encoding="utf-8-sig")):
+            issues.append(dict(severity="FAIL", code="H04", line=0, message="批次交接缺少记录正文。"))
 
     # 5. Writing mapping (required for recreation / fusion / imitation)
-    mapping_file = find_range_file(ver_docs / "写作对应", start, end)
+    mapping_file = find_range_file(ver_docs / "写作对应", start, end, unit)
     if mapping_file is not None:
         meta["checked_files"]["writing_mapping"] = str(mapping_file)
+        if not legacy and mode in ("recreation", "fusion") and expected_count <= 5:
+            issues.extend(check_episode_mapping(mapping_file, list(range(start, end + 1)), ref_start))
     elif mode in ("recreation", "fusion", "imitation"):
         issues.append({
             "severity": "FAIL",
             "code": "H05",
             "line": 0,
-            "message": f"模式 `{mode}` 缺少 `稿件资料/{version}/写作对应/` 下对应 `{start}-{end}` 场的写作对应文件。",
+            "message": f"模式 `{mode}` 缺少 `稿件资料/{version}/写作对应/` 下对应 `{start}-{end}` {unit}的写作对应文件。",
         })
 
     # 6. Living canon records (including action/dialogue craft card) & project index
@@ -1324,6 +1426,12 @@ def format_report(payload: dict[str, Any]) -> str:
             f"正文统计：{st['path']} ｜ 集头 {st['episodes']} / 场次 {st['scenes']} / "
             f"动作行 {st['action_lines']} / 对白行 {st['dialogue_lines']}"
         )
+        def describe(row: dict[str, int]) -> str:
+            return (f"第{row['episode']}集 {row['scenes']}场 / 动作{row['actions']}行 / "
+                    f"对白{row['dialogue']}行 {row['chars']}字")
+        refs = st.get("reference_episodes", [])
+        for i, row in enumerate(st.get("by_episode", [])):
+            lines.append(describe(row) + (" ｜ 主案例" + describe(refs[i]) if i < len(refs) else ""))
         cad = st.get("cadence")
         if cad and cad.get("target", {}).get("spoken", {}).get("count", 0) > 0:
             tsp = cad["target"]["spoken"]
@@ -1343,7 +1451,7 @@ def format_report(payload: dict[str, Any]) -> str:
     if "handoff" in payload:
         hf = payload["handoff"]
         lines.append(
-            f"落盘核销：{hf['project']} ｜ 版本 {hf['version']} ｜ 范围 {hf['range']} 场"
+            f"落盘核销：{hf['project']} ｜ 版本 {hf['version']} ｜ 范围 {hf['range']} {hf['unit']}"
         )
     if not payload["issues"]:
         lines.append("[PASS] 全部客观硬底线通过。")
@@ -1497,9 +1605,9 @@ def run_self_test() -> int:
 谢凛：账册里的三笔亏空，今天不交代清楚谁也别想迈出大门！
 """
     i_fus = check_reference_gates(parse_script_text(fusion_bad, "f.txt"), [p_ref_a, p_ref_b],
-                                  {"signature_lines": ["账册里的三笔亏空，今天不交代清楚谁也别想迈出大门"]}, set())
+                                  {"signature_lines": ["账册里的三笔亏空，今天不交代清楚谁也别想迈出大门"]}, set(), is_fusion=True)
     assert_case(
-        "9. 多剧融合(>=2参考)自动升级为 F01/F02 联合拦截",
+        "9. 多剧融合显式使用 F01/F02 联合拦截",
         {x["code"] for x in i_fus if x["severity"] == "FAIL"} == {"F01", "F02"},
         str(i_fus),
     )
@@ -1529,12 +1637,12 @@ def run_self_test() -> int:
         (proj / "稿件资料" / "v1" / "推进情绪与表现手法.md").write_text("# 动作与对白表现手法卡\n", encoding="utf-8")
         (proj / "项目索引.md").write_text("# 项目索引\n当前版本：v1\n", encoding="utf-8")
 
-        h_issues, _ = verify_handoff(proj, "v1", "1-2", "recreation", None)
+        h_issues, _ = verify_handoff(proj, "v1", "1-2", "recreation", None, legacy=True)
         assert_case("10. Gate 3 落盘齐备核销（完整项目）应 PASS", not h_issues, str(h_issues))
 
         # Remove 推进情绪与表现手法.md and verify H06 WARN
         (proj / "稿件资料" / "v1" / "推进情绪与表现手法.md").unlink()
-        h_craft_miss, _ = verify_handoff(proj, "v1", "1-2", "recreation", None)
+        h_craft_miss, _ = verify_handoff(proj, "v1", "1-2", "recreation", None, legacy=True)
         assert_case(
             "10b. Gate 3 缺失推进情绪与表现手法卡应触发 H06 WARN",
             any(x["code"] == "H06" and x["severity"] == "WARN" for x in h_craft_miss),
@@ -1544,7 +1652,7 @@ def run_self_test() -> int:
 
         # Remove check record and verify H02 FAIL
         (proj / "稿件资料" / "v1" / "检查记录" / "第001-002场.md").unlink()
-        h_miss, _ = verify_handoff(proj, "v1", "1-2", "recreation", None)
+        h_miss, _ = verify_handoff(proj, "v1", "1-2", "recreation", None, legacy=True)
         assert_case(
             "11. Gate 3 缺失检查记录应拦截 H02",
             any(x["code"] == "H02" and x["severity"] == "FAIL" for x in h_miss),
@@ -1576,7 +1684,7 @@ def run_self_test() -> int:
             bad_map.write_text(mapping, encoding="utf-8")
             record.write_text(review, encoding="utf-8")
             mapping_issues = check_mapping_file(bad_map, [], {}, set())
-            handoff_issues, _ = verify_handoff(proj, "v1", "1-2", "recreation", None)
+            handoff_issues, _ = verify_handoff(proj, "v1", "1-2", "recreation", None, legacy=True)
             assert_case("R05/H02 " + label,
                         any(i["severity"] == "FAIL" for i in mapping_issues) == empty
                         and any(i["code"] == "H02" for i in handoff_issues) == empty)
@@ -1587,7 +1695,7 @@ def run_self_test() -> int:
         def cli(*args: str) -> tuple[int, list[str]]:
             output = StringIO()
             with redirect_stdout(output):
-                status = main([*args, "--json"])
+                status = main([*args, "--legacy-scenes", "--json"])
             return status, [issue["code"] for issue in json.loads(output.getvalue())["issues"]
                             if issue["severity"] == "FAIL"]
 
@@ -1644,6 +1752,71 @@ def run_self_test() -> int:
             str(current), "--ref", str(reference), "--plan", str(plan)) == (1, ["R02"])
             and cli(str(current), "--ref", str(reference), "--plan", str(plan),
                     "--retain", "空箱子，赎人命。") == (0, []))
+
+    # Episode-first CLI: separate fixture so old scene ranges cannot accidentally satisfy it.
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        docs = root / "稿件资料/v1"
+        body = root / "正文/v1/第004-005集.txt"
+        body.parent.mkdir(parents=True)
+        for folder in ("检查记录", "写作对应", "批次交接", "五集概括"):
+            (docs / folder).mkdir(parents=True)
+        for name in ("人物与核心设定", "当前剧情状态", "推进情绪与表现手法"):
+            (docs / (name + ".md")).write_text("小林接班。", encoding="utf-8")
+        (root / "项目索引.md").write_text("v1 第4至5集", encoding="utf-8")
+        for name in ("检查记录", "批次交接"):
+            (docs / name / "第004-005集.md").write_text("小林已接班。", encoding="utf-8")
+        mapping = docs / "写作对应/第004-005集.md"
+        table = ("| 新集 | 原集 | 写后实际落点 | 合理化设计 | 表现手法 |\n|---|---|---|---|---|\n"
+                 "| 4 | 第4集 | 小林坐下 | 接班 | 动作 |\n| 第5集 | 5 | 小林下班 | 锁门 | 停顿 |\n")
+        mapping.write_text(table, encoding="utf-8")
+        ep4 = "第4集\n4-1 日 内 值班室\n人物：小林\n△小林坐下。\n"
+        ep5 = "第5集\n5-1 夜 外 走廊\n人物：小林\n小林：下班了。\n"
+        body.write_text(ep4 + ep5, encoding="utf-8")
+        sources = []
+        for ep in (4, 5):
+            path = root / f"原{ep}.md"
+            path.write_text(f"## 第{ep}集【时长未取得】\n> [技法] 对照\n### {ep}-1 日 内 书房\n人物：老张\n"
+                            f"△老张推窗。\n### {ep}-2 日 外 庭院\n人物：老张\n老张：" + "啊" * 50, encoding="utf-8")
+            sources.extend(["--ref", str(path)])
+
+        def run(*args: str) -> list[str]:
+            output = StringIO()
+            with redirect_stdout(output):
+                main([*args, "--json"])
+            return [i["code"] for i in json.loads(output.getvalue())["issues"]]
+
+        gate = [str(body), "--mode", "recreation", "--mapping", str(mapping), "--range", "4-5"]
+        verify = ["--verify-handoff", "--mode", "recreation", "--project", str(root), "--version", "v1", "--range", "4-5"]
+        assert_case("逐集对应允许不同场数，同一剧多文件，容量明显偏离只警告", run(*gate, *sources) == ["E02", "E02"])
+        assert_case("拒绝文件名与实际范围不符", "G02" in run(str(body), "--range", "5-6"))
+        assert_case("按集限量不按场限量", "G02" in run(str(body), "--expected-episodes", "1")
+                    and not run(str(body), "--expected-episodes", "2"))
+        assert_case("普通逐集复刻缺对应表退回", "R05" in run(str(body), "--mode", "recreation", *sources))
+        assert_case("主案例缺集、错序、重复均拦", all("E01" in run(*gate, *args) for args in
+                    (sources[:2], sources[2:] + sources[:2], sources[:2] * 2)))
+        assert_case("辅助参考不计入主案例集数", "E01" not in run(*gate, *sources, "--mode", "fusion", "--aux-ref", sources[1]))
+        assert_case("同场数不同集数、错范围、缺集头、空集、首场未重置均拦", all(
+            episode_checks(parse_script_text(sample), 2, 4) for sample in (
+                ep4 + ep5.replace("第5集\n5-1", "4-2"), ep4 + ep5.replace("5", "6"), ep4[4:] + ep5,
+                ep4 + "第5集", ep4.replace("4-1", "4-2") + ep5, ep4 + "第4集\n" + ep5)))
+        assert_case("跨批按末集衔接，不跨批拆集", "G02" in run(str(body), "--prev", sources[1])
+                    and not episode_checks(parse_script_text(ep5), previous=parse_script_text(ep4)))
+        assert_case("五集概括缺失", "H03" in run(*verify))
+        group = docs / "五集概括/第001-005集.md"
+        group.write_text("前五集已交班。", encoding="utf-8")
+        assert_case("实际核销起止集与追加尾组", run(*verify) == [] and run(*gate, *sources, *verify) == ["E02", "E02"])
+        overlap = docs / "五集概括/第004-005集.md"
+        overlap.write_text("重复。", encoding="utf-8")
+        assert_case("五集概括重叠", "H03" in run(*verify))
+        for problem, invalid in (("错位", table.replace("第4集", "3")), ("空落点", table.replace("小林坐下", "待回填")),
+                                 ("缺行", table.split("| 第5集")[0])):
+            mapping.write_text(invalid, encoding="utf-8")
+            assert_case("写作对应" + problem, "R05" in run(*gate, *sources) and "R05" in run(*verify))
+        mapping.write_text(table.replace("第4集", "8").replace("| 5 |", "| 9 |"), encoding="utf-8")
+        assert_case("确认偏移才允许跨号映射", "R05" not in run(*verify, "--ref-start", "8"))
+        assert_case("场文件不顶替集文件", file_range(Path("第004-005场.md"), "集") is None
+                    and file_range(Path("第001-005集.md"), "集") != (5, 5))
 
     # Dialogue cadence tests (D01 / R04)
     fast_ref_text = "\n".join([
@@ -1824,8 +1997,12 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="微短剧/漫剧写作批次机检与 Gate 3 落盘核销。"
     )
-    parser.add_argument("script", nargs="?", help="待检纯净剧本路径（如 正文/v1/第001-020场.txt）")
-    parser.add_argument("--expected-scenes", type=int, default=None, help="本批预期场数（校验 G02）")
+    parser.add_argument("script", nargs="?", help="待检纯净剧本路径（如 正文/v1/第001-005集.txt）")
+    parser.add_argument("--expected-episodes", type=int, help="本批完整集数（1–5）；有 --range 时自动核对起止集")
+    parser.add_argument("--ref-start", type=int, help="主案例起始集，默认与目标首集同号；仅用于已确认的偏移")
+    parser.add_argument("--aux-ref", action="append", default=[], help="融合辅助案例；参与查重，不计入主案例集数")
+    parser.add_argument("--legacy-scenes", action="store_true", help="只复查历史按场交付，绝不据场数推算集数")
+    parser.add_argument("--expected-scenes", type=int, help="旧稿预期场数，隐含 --legacy-scenes")
     parser.add_argument(
         "--mode",
         choices=["recreation", "fusion", "imitation", "continuation", "adaptation"],
@@ -1837,7 +2014,7 @@ def main(argv: list[str] | None = None) -> int:
         "--ref",
         action="append",
         default=[],
-        help="参考剧对应原场/精拆稿路径（可重复传多个；>=2 自动激活 F01/F02 融合联合校验）",
+        help="主案例本批完整集正文/精拆，可按集顺序重复传入同一剧的文件",
     )
     parser.add_argument("--plan", default=None, help="创作方案路径（GATE-SPEC 支持角色、参考专名、保留项和可重复的 signature_lines: 标志性原句）")
     parser.add_argument("--mapping", default=None, help="写作对应路径（可选校验 R05 存在性与去壳/回填）")
@@ -1847,7 +2024,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--verify-handoff", action="store_true", help="执行 Gate 3 落盘契约核销")
     parser.add_argument("--project", default=None, help="创作项目根目录（配合 --verify-handoff）")
     parser.add_argument("--version", default=None, help="稿件版本号，如 v1（配合 --verify-handoff）")
-    parser.add_argument("--range", dest="scene_range", default=None, help="本批场次范围，如 1-20（配合 --verify-handoff）")
+    parser.add_argument("--range", help="本批集号范围，如 1-5，单集用 1-1；核销必传")
 
     parser.add_argument("--json", action="store_true", help="输出 JSON 格式报告")
     parser.add_argument("--self-test", action="store_true", help="运行内置回归自测")
@@ -1861,6 +2038,28 @@ def main(argv: list[str] | None = None) -> int:
 
     issues: list[dict[str, Any]] = []
     payload: dict[str, Any] = {}
+    legacy = args.legacy_scenes or args.expected_scenes is not None
+    if legacy and (args.expected_episodes is not None or args.ref_start is not None):
+        parser.error("旧场次复查与分集参数不能混用。")
+    if args.ref_start is not None and args.mode not in ('recreation', 'fusion'):
+        parser.error("--ref-start 只适用于逐集复刻和融合。")
+    if args.ref_start is not None and args.ref_start < 1:
+        parser.error("主案例起始集必须为正数。")
+    if args.aux_ref and args.mode != 'fusion':
+        parser.error("--aux-ref 仅用于 fusion 辅助来源。")
+    start, end, expected = None, None, args.expected_episodes
+    if legacy and args.range and not args.verify_handoff:
+        parser.error("旧场稿的 --range 只用于 --verify-handoff。")
+    if args.range and not legacy:
+        try:
+            start, end = parse_range_arg(args.range)
+        except ValueError as exc:
+            parser.error(str(exc))
+        if expected is not None and expected != end - start + 1:
+            parser.error("--range 与 --expected-episodes 不一致。")
+        expected = end - start + 1
+    if expected is not None and not 1 <= expected <= 5:
+        parser.error("每批必须是 1–5 个完整集。")
 
     prev_parsed = None
     if args.prev:
@@ -1886,7 +2085,7 @@ def main(argv: list[str] | None = None) -> int:
         retained = set(spec.get("retained_terms", [])) | {t.strip() for t in args.retain if t.strip()}
 
         ref_docs: list[ParsedScript] = []
-        for rp in args.ref:
+        for rp in args.ref + args.aux_ref:
             rpath = Path(rp)
             if not rpath.is_file():
                 print(f"[ERROR] 参考文件不存在：{rpath}", file=sys.stderr)
@@ -1894,13 +2093,39 @@ def main(argv: list[str] | None = None) -> int:
             ref_docs.append(parse_script_text(rpath.read_text(encoding="utf-8-sig"), str(rpath), is_reference=True))
 
         issues.extend(check_g01_structure(parsed))
-        issues.extend(check_g02_continuity(parsed, args.expected_scenes, prev_parsed))
-        issues.extend(check_reference_gates(parsed, ref_docs, spec, retained))
-        cad_issues, cad_meta = check_dialogue_cadence(parsed, ref_docs)
+        target_rows = episode_stats(parsed) if not legacy else []
+        if not legacy:
+            named = file_range(script_path, "集")
+            if named and start is not None and named != (start, end):
+                issues.append(dict(severity="FAIL", code="G02", line=1, message="--range 与正文文件名不符。"))
+            if named and start is None:
+                start, last = named
+                if expected is not None and expected != last - start + 1:
+                    issues.append(dict(severity="FAIL", code="G02", line=1, message="预期集数与正文文件名不符。"))
+                expected = last - start + 1
+        ref_rows = []
+        primary = ref_docs[:len(args.ref)]
+        paired = not legacy and args.mode in ("recreation", "fusion")
+        if legacy:
+            issues.extend(check_g02_continuity(parsed, args.expected_scenes, prev_parsed))
+        else:
+            issues.extend(episode_checks(parsed, expected, start, prev_parsed))
+        if paired:
+            pair_issues, ref_rows = check_pairs(target_rows, primary, args.ref_start)
+            issues.extend(pair_issues)
+            if args.mode == "fusion" and not args.aux_ref:
+                issues.append(dict(severity="FAIL", code="E01", line=0, message="融合需用 --aux-ref 指明辅助来源。"))
+            if not args.mapping:
+                issues.append(dict(severity="FAIL", code="R05", line=0, message="逐集复刻或融合必须提供 --mapping 写作对应。"))
+        issues.extend(check_reference_gates(parsed, ref_docs, spec, retained, is_fusion=args.mode == "fusion"))
+        cad_issues, cad_meta = check_dialogue_cadence(parsed, primary)
         issues.extend(cad_issues)
 
         if args.mapping:
-            issues.extend(check_mapping_file(Path(args.mapping), ref_docs, spec, retained))
+            mapping = Path(args.mapping)
+            issues.extend(check_mapping_file(mapping, ref_docs, spec, retained))
+            if paired and mapping.is_file():
+                issues.extend(check_episode_mapping(mapping, [ep for _, ep in parsed.ep_headers], args.ref_start))
 
         action_cnt = sum(1 for sc in parsed.scenes for ln in sc.lines if ln.kind == "action")
         dialogue_cnt = sum(1 for sc in parsed.scenes for ln in sc.lines if ln.kind == "dialogue")
@@ -1911,19 +2136,21 @@ def main(argv: list[str] | None = None) -> int:
             "action_lines": action_cnt,
             "dialogue_lines": dialogue_cnt,
             "cadence": cad_meta,
+            "by_episode": target_rows,
+            "reference_episodes": ref_rows,
         }
 
     if args.verify_handoff:
-        if not args.project or not args.version or not args.scene_range:
+        if not args.project or not args.version or not args.range:
             parser.error("--verify-handoff 必须同时提供 --project、--version 和 --range。")
         try:
             h_issues, h_meta = verify_handoff(
                 Path(args.project),
                 args.version,
-                args.scene_range,
+                args.range,
                 args.mode,
                 Path(args.script) if args.script else None,
-                previous=prev_parsed,
+                previous=prev_parsed, legacy=legacy, ref_start=args.ref_start,
             )
         except ValueError as exc:
             print(f"[ERROR] {exc}", file=sys.stderr)

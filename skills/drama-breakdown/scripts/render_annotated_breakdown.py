@@ -179,7 +179,8 @@ def parse_markdown(content: str) -> Document:
         nonlocal current_ep, ep_line_counter
         if current_ep is None:
             ep_line_counter = 0
-            current_ep = EpisodeBlock(title="第1集", duration="时长未取得", line_no=next_line_no(), raw_line=raw_line)
+            # Keep legacy scenes together without inventing an episode boundary.
+            current_ep = EpisodeBlock(title="", line_no=next_line_no(), raw_line=raw_line)
             doc.episodes.append(current_ep)
         return current_ep
 
@@ -187,7 +188,7 @@ def parse_markdown(content: str) -> Document:
         nonlocal current_scene
         ep = ensure_episode(raw_line)
         if current_scene is None:
-            current_scene = SceneBlock(header="1-1 未命名场次", line_no=next_line_no(), raw_line=raw_line)
+            current_scene = SceneBlock(header="未命名场次", line_no=next_line_no(), raw_line=raw_line)
             ep.scenes.append(current_scene)
         return current_scene
 
@@ -359,7 +360,7 @@ def parse_markdown(content: str) -> Document:
 def validate_document(doc: Document) -> Tuple[List[dict], dict]:
     issues: List[dict] = list(doc.parse_errors)
     stats = {
-        "episodes": len(doc.episodes),
+        "episodes": sum(bool(ep.title) for ep in doc.episodes),
         "scenes": 0,
         "explicit_beats": 0,
         "script_lines": 0,
@@ -375,15 +376,32 @@ def validate_document(doc: Document) -> Tuple[List[dict], dict]:
             "message": "未识别到任何集头（格式应为 `## 第1集【1min54s】` 或 `## 第1集【时长未取得】`）。",
         })
 
+    seen_episodes = set()
     for ep in doc.episodes:
-        if not ep.techniques:
+        number = re.fullmatch(r"第(\d+)集", ep.title)
+        key = int(number[1]) if number else ep.title
+        if ep.title and (key in seen_episodes or key == 0):
+            issues.append(dict(severity="FAIL", line=ep.raw_line, rule="invalid_episode",
+                               message=f"{ep.title} 集号重复或无效，同集片段请先按原序归并。"))
+        seen_episodes.add(key)
+        if not ep.scenes:
+            issues.append(dict(severity="FAIL", line=ep.raw_line, rule="empty_episode",
+                               message=f"{ep.title} 缺少场次与还原正文。"))
+        if not ep.title:
+            issues.append({
+                "severity": "WARN",
+                "line": ep.raw_line,
+                "rule": "unassigned_scenes",
+                "message": "未找到对应集头，保留原场次，不计入集数。请核实分集依据。",
+            })
+        elif not ep.techniques:
             issues.append({
                 "severity": "WARN",
                 "line": ep.raw_line,
                 "rule": "missing_technique",
                 "message": f"{ep.title} 缺少集级核心技法标签（`> [技法] ...`）。",
             })
-        if not ep.duration:
+        if ep.title and not ep.duration:
             issues.append({
                 "severity": "WARN",
                 "line": ep.raw_line,
@@ -393,6 +411,13 @@ def validate_document(doc: Document) -> Tuple[List[dict], dict]:
 
         for sc in ep.scenes:
             stats["scenes"] += 1
+            scene_id = re.match(r"(\d+)\s*[-－—]\s*\d+", sc.header)
+            if number and scene_id and int(scene_id[1]) != key:
+                issues.append(dict(severity="FAIL", line=sc.raw_line, rule="wrong_episode",
+                                   message=f"{ep.title} 与场头 `{sc.header}` 的集号不符。"))
+            if not any(beat.items for beat in sc.beats):
+                issues.append(dict(severity="FAIL", line=sc.raw_line, rule="empty_scene",
+                                   message=f"场次 `{sc.header}` 缺少还原正文。"))
             if not sc.camera:
                 issues.append({
                     "severity": "WARN",
@@ -547,7 +572,8 @@ def export_clean_script(doc: Document) -> str:
     for ep_idx, ep in enumerate(doc.episodes):
         if ep_idx > 0:
             out.append("")
-        out.append(ep.title)
+        if ep.title:
+            out.append(ep.title)
         for sc in ep.scenes:
             out.append("")
             out.append(sc.header)
@@ -570,7 +596,7 @@ def export_skeleton(doc: Document) -> str:
         dur = f"【{ep.duration}】" if ep.duration else ""
         tech = f" ｜ 核心技法：{'、'.join(ep.techniques)}" if ep.techniques else ""
         out.append("")
-        out.append(f"## {ep.title}{dur}{tech}")
+        out.append(f"## {ep.title or '未分集'}{dur}{tech}")
 
         mech_counts: dict[str, int] = {}
         emo_counts: dict[str, int] = {}
@@ -613,7 +639,7 @@ def export_skeleton(doc: Document) -> str:
                 out.extend(events)
 
         out.append("")
-        out.append(f"**本集骨架汇总**：共 {len(ep.scenes)} 场 / {total_beats} 个显式微节拍；烈度波形：`{' → '.join(intensity_wave)}`")
+        out.append(f"**{'本集' if ep.title else '未分集'}骨架汇总**：共 {len(ep.scenes)} 场 / {total_beats} 个显式微节拍；烈度波形：`{' → '.join(intensity_wave)}`")
         if mech_counts:
             mech_summary = "、".join(f"{k}×{v}" for k, v in sorted(mech_counts.items(), key=lambda x: -x[1]))
             out.append(f"- 机制分布：{mech_summary}")
@@ -654,7 +680,7 @@ def export_html(doc: Document) -> str:
         body_parts.append('<section class="episode">')
         body_parts.append(
             f'<div class="ep-header">'
-            f'  <div class="ep-title-row"><span class="ln">{ep.line_no}</span><h1>{e(ep.title)}{dur_html}</h1></div>'
+            f'  <div class="ep-title-row"><span class="ln">{ep.line_no}</span><h1>{e(ep.title) or "未分集"}{dur_html}</h1></div>'
             f'  {tech_html}'
             f'</div>'
         )
