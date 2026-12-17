@@ -5,13 +5,13 @@
 | Skill 名称 | 职责边界 | 核心脚本 |
 | --- | --- | --- |
 | [`drama-breakdown`](skills/drama-breakdown/SKILL.md) | **输入拆解端**：视频/剧本拉片还原、逐集五层精拆批注（镜头/功能/6类机制/7类看点L1–L3/微节拍`增：`）、按需导出彩色 HTML、提炼五集概括与**可迁移的动作对白表现手法卡** | `scripts/render_annotated_breakdown.py` |
-| [`drama-recreation`](skills/drama-recreation/SKILL.md) | **核心编剧端**：立项方案确认、**一比一复刻（骨同·筋同·肉异）**、多剧融合、续写、网文改编、对标仿写，每批最多 5 集串行与四道写作闸门闭环 | `scripts/check_script_batch.py` |
+| [`drama-recreation`](skills/drama-recreation/SKILL.md) | **核心编剧端**：内置[榆钱·爆款编剧与审稿引擎](skills/drama-recreation/references/yuqian/engine.md)（选题、原创、六分法则审改）、立项方案确认、[逐集复刻受众情绪](skills/drama-recreation/references/recreation.md)（骨同·筋同·肉异）、多剧融合、续写、网文改编、对标仿写，每批最多 5 集串行与四道写作闸门闭环 | `scripts/check_script_batch.py` |
 | [`drama-packaging`](skills/drama-packaging/SKILL.md) | **提审包装端**：上剧剧壳四件套（短剧名称、4–6 字短剧别名、100–200 字含主角姓名短剧简介、12 字内一句话推荐）生成、驳回词库维护与合规机检 | `scripts/check_submission_meta.py` |
 
 ## 按集使用
 
 - **一集是一次完整的观看单元**。拉片逐集留原片时码、交锋与集末，分析每五集一组。写作、进度、验收和采用都数集；场号只定位集内的戏，不按场数推算集数。
-- **单案例复刻**：指定第 1–12 集，按 1–5、6–10、11–12 集串行交付。每集与原集核对开场、交锋、信息揭晓、情绪兑现和最后一拍；允许换场景和场数，不挪戏凑集。融合只跟主案例分集。
+- **单案例复刻**：指定第 1–12 集，按 1–5、6–10、11–12 集串行交付。默认一比一对齐具体受众的代入、期待变化与集末兑现程度，用本剧条件原创冲突，不按原事件逐场换皮。明确指定时才额外锁定相应事件或演法。融合只跟主案例分集。
 - **核验**：见[写作闸门](skills/drama-recreation/references/writing-gates.md)。脚本检查集号、覆盖和对应记录，逐集给出对白及动作统计；故事等效须回读，时长须成片实测。历史按场稿仅显式复查，不自动迁移。
 
 ## 安装与同步

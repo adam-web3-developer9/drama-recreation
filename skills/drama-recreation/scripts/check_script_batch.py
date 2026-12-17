@@ -26,7 +26,7 @@ Checks:
              passed `--ref` scenes; advisory only, never FAIL).
   D01 [WARN] Anti-monologue-packing radar (flags >=85-char spoken / >=110-char OS
              lines and adjacent >=65-char lines by the same speaker; advisory only).
-  R05 [FAIL/WARN] Recreation/fusion mapping presence & skeleton/post-write check.
+  R05 [FAIL/WARN] Episode mapping presence, audience expectation, progression, new causality & landing (structure only).
   E01/E02 Episode pairing & capacity signals (semantic review still required).
   H01..H06 [FAIL/WARN] Gate 3 `--verify-handoff` artifact & index completeness.
 
@@ -1029,7 +1029,7 @@ def check_mapping_file(
             "severity": "FAIL",
             "code": "R05",
             "line": 1,
-            "message": f"缺少写作对应文件：`{mapping_path}`（复刻/融合须先落盘剥皮抽骨与合理化对应）。",
+            "message": f"缺少写作对应文件：`{mapping_path}`（复刻/融合须先记录逐集受众期待、变化与新稿因果）。",
         })
         return issues
 
@@ -1043,7 +1043,7 @@ def check_mapping_file(
         })
         return issues
 
-    if not any(k in text for k in ("合理化", "拟实现", "新事件", "新剧落法", "新剧依据", "本剧依据")):
+    if not any(k in text for k in ("本剧因果", "合理化", "拟实现", "新事件", "新剧落法", "新剧依据", "本剧依据")):
         issues.append({
             "severity": "WARN",
             "code": "R05",
@@ -1051,12 +1051,12 @@ def check_mapping_file(
             "message": "写作对应未识别到本剧如何承接这一拍的记录，请核对已有内容。",
         })
 
-    if not any(k in text for k in ("表现手法", "动作与对白", "动作对白", "演法", "拆句", "短句", "实物", "筋")):
+    if not any(k in text for k in ("情绪推进与卡点", "表现手法", "动作与对白", "动作对白", "演法", "拆句", "短句", "实物", "筋")):
         issues.append({
             "severity": "WARN",
             "code": "R05",
             "line": 1,
-            "message": "写作对应未识别到原场表现手法栏目，可回看记录是否已写明原场如何推动情绪。",
+            "message": "写作对应未识别到期待如何变化、兑现到哪一步的记录，核对情绪推进与卡点。",
         })
 
     if "写后" not in text and "实际落点" not in text and "纠偏" not in text:
@@ -1083,7 +1083,7 @@ def check_mapping_file(
             cols = [c.strip() for c in s.strip("|").split("|")]
             if skeleton_col_idx is None:
                 for ci, col in enumerate(cols):
-                    if "去壳" in col or "爆款骨架" in col:
+                    if col == "受众与期待" or "去壳" in col or "爆款骨架" in col:
                         skeleton_col_idx = ci
                         break
                 continue
@@ -1097,7 +1097,7 @@ def check_mapping_file(
                         "severity": "WARN",
                         "code": "R05",
                         "line": idx,
-                        "message": f"写作对应「去壳骨架」栏含参考专名：{'、'.join(sorted(leaked))}，供回读。",
+                        "message": f"写作对应的受众或去壳栏含参考专名：{'、'.join(sorted(leaked))}，供回读。",
                     })
                     break
 
@@ -1181,7 +1181,7 @@ def check_pairs(target: list[dict[str, int]], sources: list[ParsedScript],
             a, b = new['chars'], old['chars']
             if abs(a - b) >= 30 and abs(a - b) > b * 0.30:
                 issues.append(dict(severity='WARN', code='E02', line=0,
-                                   message=f"第{new['episode']}集对白量 {a} 字，原第{old['episode']}集 {b} 字，回读交锋与停顿，不按字数填戏。"))
+                                   message=f"第{new['episode']}集对白量 {a} 字，原第{old['episode']}集 {b} 字，回读期待变化是否演足，不按字数填戏。"))
     return issues, [] if any(i["severity"] == "FAIL" for i in issues) else refs
 
 
@@ -1189,27 +1189,49 @@ def check_episode_mapping(path: Path, episodes: list[int], ref_start: int | None
     """Validate the actual per-episode rows, not just a Markdown heading."""
     rows = []
     keys = ('新集', '原集', '写后实际落点')
+    experience = ('受众与期待', '情绪推进与卡点', '本剧因果')
     indices = None
-    for raw in path.read_text(encoding='utf-8-sig').splitlines():
+    legacy_line = None
+
+    def fail(message: str) -> list[dict[str, Any]]:
+        return [dict(severity='FAIL', code='R05', line=line_no, message=f'{path.name}：{message}')]
+
+    for line_no, raw in enumerate(path.read_text(encoding='utf-8-sig').splitlines(), 1):
         if not raw.strip().startswith('|'):
             indices = None
             continue
-        cells = [c.strip().strip('`*') for c in raw.strip().strip('|').split('|')]
+        cells = [c.strip().strip('`*').strip() for c in raw.strip()[1:].removesuffix('|').split('|')]
         if all(k in cells for k in keys):
-            indices = [cells.index(k) for k in keys]
+            # Legacy episode tables remain readable. Once upgraded, require the full new contract.
+            columns = keys
+            if any(k in cells for k in experience):
+                columns += experience
+            else:
+                legacy_line = line_no
+            for key in columns:
+                if cells.count(key) != 1:
+                    return fail(f'逐集表缺少或重复「{key}」列。')
+            indices = {key: cells.index(key) for key in columns}
         elif indices and not re.fullmatch(r'[|:\s-]+', raw):
-            if max(indices) >= len(cells):
-                return [dict(severity='FAIL', code='R05', line=0, message=f'{path.name}：逐集表缺列。')]
-            new, old, landing = [cells[i] for i in indices]
-            pair = [re.fullmatch(r'(?:第\s*\d+\s*集|\d+)', x) for x in (new, old)]
-            if (not all(pair) or not has_record_content(landing)
-                    or landing.strip('。') in ('待回填', '待写', '待核', '已对齐', '已落实', '同上', '待定')):
-                return [dict(severity='FAIL', code='R05', line=0, message=f'{path.name}：集号或写后实际落点缺失：{raw}')]
+            if max(indices.values()) >= len(cells):
+                return fail('逐集表缺列。')
+            new, old = cells[indices['新集']], cells[indices['原集']]
+            if not all(re.fullmatch(r'(?:第\s*\d+\s*集|\d+)', x) for x in (new, old)):
+                return fail('新集或原集集号缺失或格式错误。')
+            for key, index in indices.items():
+                if key in ('新集', '原集'):
+                    continue
+                value = cells[index].strip('。')
+                if not has_record_content(value) or value in ('待回填', '待写', '待核', '已对齐', '已落实', '同上', '待定'):
+                    return fail(f'{new}：「{key}」缺失或未回填。')
             rows.append(tuple(int(x.strip('第集')) for x in (new, old)))
     first = ref_start if ref_start is not None else (episodes[0] if episodes else 1)
     if not rows or rows != [(ep, first + i) for i, ep in enumerate(episodes)]:
         return [dict(severity='FAIL', code='R05', line=0,
                      message=f'{path.name} 需逐集一行（新集、原集、写后实际落点），核对集号、顺序及遗漏。')]
+    if legacy_line is not None:
+        return [dict(severity='WARN', code='R05', line=legacy_line,
+                     message=f'{path.name}：旧表只核集号与落点；新写批次请补受众与期待、情绪推进与卡点、本剧因果。')]
     return []
 
 
@@ -1767,8 +1789,12 @@ def run_self_test() -> int:
         for name in ("检查记录", "批次交接"):
             (docs / name / "第004-005集.md").write_text("小林已接班。", encoding="utf-8")
         mapping = docs / "写作对应/第004-005集.md"
-        table = ("| 新集 | 原集 | 写后实际落点 | 合理化设计 | 表现手法 |\n|---|---|---|---|---|\n"
+        legacy_table = ("| 新集 | 原集 | 写后实际落点 | 合理化设计 | 表现手法 |\n|---|---|---|---|---|\n"
                  "| 4 | 第4集 | 小林坐下 | 接班 | 动作 |\n| 第5集 | 5 | 小林下班 | 锁门 | 停顿 |\n")
+        table = ("| 新集 | 原集 | 受众与期待 | 情绪推进与卡点 | 本剧因果 | 写后实际落点 |\n"
+                 "|---|---|---|---|---|---|\n"
+                 "| 4 | 第4集 | 被当临时工的人盼被接纳 | 担心被赶走到第一次获准留下 | 老师傅交出座位 | 小林坐下 |\n"
+                 "| 第5集 | 5 | 新人盼独立值班 | 受托到独自守完夜班 | 小林接下钥匙 | 小林下班 |\n")
         mapping.write_text(table, encoding="utf-8")
         ep4 = "第4集\n4-1 日 内 值班室\n人物：小林\n△小林坐下。\n"
         ep5 = "第5集\n5-1 夜 外 走廊\n人物：小林\n小林：下班了。\n"
@@ -1806,6 +1832,19 @@ def run_self_test() -> int:
         group = docs / "五集概括/第001-005集.md"
         group.write_text("前五集已交班。", encoding="utf-8")
         assert_case("实际核销起止集与追加尾组", run(*verify) == [] and run(*gate, *sources, *verify) == ["E02", "E02"])
+        for label, invalid in (("缺情绪列", table.replace("情绪推进与卡点", "原场表现手法")),
+                               ("受众占位", table.replace("新人盼独立值班", "待补")),
+                               ("空推进", table.replace("受托到独自守完夜班", "")),
+                               ("空因果", table.replace("老师傅交出座位", "同上")),
+                               ("重复列", table.replace("本剧因果", "受众与期待"))):
+            mapping.write_text(invalid, encoding="utf-8")
+            assert_case("逐集新表" + label, "R05" in run(*gate, *sources) and "R05" in run(*verify)
+                        and check_episode_mapping(mapping, [4, 5], None)[0]["severity"] == "FAIL")
+        mapping.write_text(legacy_table, encoding="utf-8")
+        previous = check_episode_mapping(mapping, [4, 5], None)
+        assert_case("旧逐集表兼容但提示补期待，不要求原场动作同构",
+                    len(previous) == 1 and previous[0]["severity"] == "WARN" and run(*verify) == ["R05"])
+        mapping.write_text(table, encoding="utf-8")
         overlap = docs / "五集概括/第004-005集.md"
         overlap.write_text("重复。", encoding="utf-8")
         assert_case("五集概括重叠", "H03" in run(*verify))
@@ -2017,7 +2056,7 @@ def main(argv: list[str] | None = None) -> int:
         help="主案例本批完整集正文/精拆，可按集顺序重复传入同一剧的文件",
     )
     parser.add_argument("--plan", default=None, help="创作方案路径（GATE-SPEC 支持角色、参考专名、保留项和可重复的 signature_lines: 标志性原句）")
-    parser.add_argument("--mapping", default=None, help="写作对应路径（可选校验 R05 存在性与去壳/回填）")
+    parser.add_argument("--mapping", default=None, help="写作对应路径（逐集复刻、融合必传；R05 核验期待、推进、因果与实际落点的记录）")
     parser.add_argument("--retain", action="append", default=[], help="用户明确指定的保留项（可重复传，自动豁免 R01/R02/R03）")
 
     # Gate 3 handoff verification
