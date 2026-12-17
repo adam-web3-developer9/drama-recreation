@@ -8,6 +8,7 @@ Design philosophy:
   review in references/writing-gates.md.
 
 Checks:
+  P01/P02 [FAIL] Opt-in --check-plan: full plan headings and nonempty sections only.
   G01 [FAIL] Industry-standard screenplay format & clean-body hygiene
              (scene headers, character lists, no spoken dialogue inside △ lines,
              no invalid speakers or bare VO/OS, no leaked breakdown/meta tags,
@@ -446,6 +447,74 @@ def parse_gate_spec(plan_path: Path) -> dict[str, list[str]]:
             items = [v.strip()] if key == "signature_lines" else [x.strip() for x in re.split(r"[、,，]+", v.strip()) if x.strip()]
             spec[key].extend(items)
     return spec
+
+
+# Standalone full-plan check. --plan remains an optional GATE-SPEC reader only.
+PLAN_SECTIONS = (
+    '受众与回报', '背景与核心设定', '主要人物与关系', '选题判断', '主线与分阶段大纲', '开篇与前三集',
+)
+
+
+def has_plan_content(body: str) -> bool:
+    """Look for one non-placeholder finding, not a score or a particular table schema."""
+    lines = [line.strip() for line in body.splitlines() if line.strip()]
+    row_labels = False
+    for i, line in enumerate(lines):
+        if line.startswith(('#', '```', '~~~')) or re.match(
+            r'^(?:characters|source_entities|signature_lines|retained_terms)\s*[:：]', line, re.I
+        ):
+            continue
+        cells = line.removeprefix('|').removesuffix('|').split('|')
+        if '|' in line and i + 1 < len(lines) and re.fullmatch(r'[|:\s-]+', lines[i + 1]):
+            # A name/field label alone isn't a finding. Other first columns can hold real analysis.
+            row_labels = clean_norm(cells[0]) in {
+                '项目', '条目', '字段', '维度', '指标', '角色', '角色关系与称谓', '姓名', '人物',
+                '集号', '阶段', '阶段集段', '序号',
+            }
+            continue
+        content = '|'.join(cells[1:] if row_labels and len(cells) > 1 else cells)
+        for field in re.split(r'[|；;。，,]|[ \t]+(?=[^ \t:：]+[:：])', content):
+            value = re.split(r'[:：]', field, maxsplit=1)[-1]
+            value = clean_norm(re.sub(r'^[\s*-]*\d+[.、)]', '', value)).lower()
+            if not any(ch.isalpha() for ch in value) or value in PLAN_SECTIONS:
+                continue
+            if re.fullmatch(r'第[一二三\d]+集', value):
+                continue
+            if re.fullmatch(r'(?:市场)?(?:数据|样本|证据|反馈)?'
+                            r'(?:待填写?|待补[充全证]?|待核[实验]?|待确认|待定|待完善|待整理|待分析|待回填|待写|待看|'
+                            r'未实证|未验证|(?:暂无|暂缺|无)(?:市场)?(?:数据|样本|证据|反馈)?|空白|占位符?|同上|略|todo|tbd|na|x)+', value):
+                continue
+            return True
+    return False
+
+
+def check_plan(text: str) -> list[dict[str, Any]]:
+    """Check the six H2 sections in project-records.md; keep source line numbers."""
+    # Remove whole anchor blocks before stripping ordinary comments, including fake headings.
+    text = re.sub(r'<!--\s*GATE-SPEC:BEGIN\s*-->.*?(?:<!--\s*GATE-SPEC:END\s*-->|\Z)|'
+                  r'<!--.*?(?:-->|\Z)|^ {0,3}(`{3,}|~{3,})[^\n]*\n.*?(?:^ {0,3}\1[ \t]*$|\Z)',
+                  lambda m: '\n' * m.group().count('\n'), text, flags=re.I | re.M | re.S)
+    issues = []
+    seen = {}
+    headings = list(re.finditer(r'^ {0,3}(#{1,2})[ \t]+(.*)$', text, re.M))
+    for i, heading in enumerate(headings):
+        title = re.sub(r'[ \t]+#+$', '', heading[2].strip())
+        if heading[1] != '##' or title not in PLAN_SECTIONS:
+            continue
+        line = text.count('\n', 0, heading.start()) + 1
+        if title in seen:
+            issues.append(dict(severity='FAIL', code='P01', line=line,
+                               message=f'二级标题「{title}」重复，首次在第 {seen[title]} 行。'))
+            continue
+        seen[title] = line
+        end = headings[i + 1].start() if i + 1 < len(headings) else len(text)
+        if not has_plan_content(text[heading.end():end]):
+            issues.append(dict(severity='FAIL', code='P02', line=line,
+                               message=f'「{title}」缺少有效内容，不能只留表头、注释或占位。'))
+    for title in PLAN_SECTIONS:
+        if title not in seen:
+            issues.append(dict(severity='FAIL', code='P01', line=0, message=f'缺少二级标题「## {title}」。'))
+    return issues
 
 
 # ---------------------------------------------------------------------------
@@ -1442,6 +1511,8 @@ def format_report(payload: dict[str, Any]) -> str:
     lines = [
         f"写作闸门机检结果：{summary['overall']}（FAIL {summary['fail']} / WARN {summary['warn']}）",
     ]
+    if "plan_path" in payload:
+        lines.append(f"完整立项方案：{payload['plan_path']} ｜ 仅核对六节标题与内容非空，不评估创作质量。")
     if "script_stats" in payload:
         st = payload["script_stats"]
         lines.append(
@@ -1775,6 +1846,46 @@ def run_self_test() -> int:
             and cli(str(current), "--ref", str(reference), "--plan", str(plan),
                     "--retain", "空箱子，赎人命。") == (0, []))
 
+        # The same optional anchor file is not a complete plan. Only --check-plan cares.
+        def plan_cli(text: str) -> tuple[int, list[str]]:
+            plan.write_text(text, encoding="utf-8-sig")
+            output = StringIO()
+            with redirect_stdout(output):
+                status = main(["--check-plan", str(plan), "--json"])
+            report = json.loads(output.getvalue())
+            return status, [i["code"] for i in report["issues"]]
+
+        anchors = plan.read_text(encoding="utf-8")
+        full = ("## 受众与回报\n被排挤的孩子盼父亲站出来。市场数据：待核\n"
+                "## 背景与核心设定\n驿站只给家眷留车位。\n"
+                "## 主要人物与关系\n|角色|选择|\n|---|---|\n|父亲|弃车陪儿子步行|\n"
+                "## 选题判断\n- 风险：弃车的代价不够直观。\n"
+                "## 主线与分阶段大纲\n父子从分开到同行。\n## 开篇与前三集\n")
+        complete = full + "第1集：儿子把伞偏向父亲。\n" + anchors
+        assert_case("完整方案允许表格、单集与市场待核", plan_cli(complete) == (0, []))
+        assert_case("方案首列分析不能被待核的市场数据抵消", plan_cli(
+            full + "|首场分析|市场数据|\n|---|---|\n|父亲弃车才让儿子相信自己没被抛下|待核|") == (0, []))
+        assert_case("方案只认同名二级标题", plan_cli(complete.replace('## 选题判断', '### 选题判断')) == (1, ['P01']))
+        assert_case("方案重复标题", plan_cli(complete + '\n## 选题判断\n补证') == (1, ['P01']))
+        for label, empty in (
+            ('空节', ''), ('仅表头', '|集号|行动|\n|:---|---:|'), ('空表项', '集号|行动\n---|---\n第1集|待补'),
+            ('仅注释', '<!--\n## 选题判断\n不能算正文\n-->'), ('仅锚点', anchors),
+            ('围栏示例', '```md\n## 选题判断\n示例内容\n```'), ('仅空字段', '- **开篇**：___\n- 结果：'),
+            ('整行空项', '**开篇**：___ **主线**：___'), ('仅待核', '市场数据：待核（无样本）'),
+            ('仅市场未实证', '受众：待分析；市场未实证'), ('仅未提供数据', '暂无市场数据'),
+            ('仅集号', '第2集'), ('仅角色名', '|角色、关系与称谓|选择|\n|---|---|\n|林秋|待定|'),
+            ('仅占位', '1. 待填\n- [TODO]\n第1集：待核。'), ('其他章节', '## 附录\n真实但不属于开篇。'),
+        ):
+            assert_case('方案' + label, plan_cli(full + empty) == (1, ['P02']))
+        with redirect_stderr(StringIO()):
+            assert_case('方案文件错误返回 2', main(['--check-plan', str(proj / '缺失.md')]) == 2)
+            try:
+                main(['--check-plan', str(plan), '--plan', str(plan)])
+            except SystemExit as exc:
+                assert_case('方案检查与旧 --plan 隔离', exc.code == 2)
+            else:
+                assert_case('方案检查与旧 --plan 隔离', False)
+
     # Episode-first CLI: separate fixture so old scene ranges cannot accidentally satisfy it.
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
@@ -1822,6 +1933,12 @@ def run_self_test() -> int:
         assert_case("主案例缺集、错序、重复均拦", all("E01" in run(*gate, *args) for args in
                     (sources[:2], sources[2:] + sources[:2], sources[:2] * 2)))
         assert_case("辅助参考不计入主案例集数", "E01" not in run(*gate, *sources, "--mode", "fusion", "--aux-ref", sources[1]))
+        assert_case("逐集复刻融合仍要求主案例配对和辅助来源",
+                    "E01" in run(*gate, *sources, "--mode", "fusion") and
+                    "E01" in run(*gate, *sources[:2], "--mode", "fusion", "--aux-ref", sources[3]))
+        assert_case("非复刻模式多参考不要求逐集对应或完整方案", all(
+            not run(str(body), *mode, *sources[2:], *sources[:2], "--plan", str(mapping))
+            for mode in ([], ["--mode", "adaptation"], ["--mode", "continuation"], ["--mode", "imitation"])))
         assert_case("同场数不同集数、错范围、缺集头、空集、首场未重置均拦", all(
             episode_checks(parse_script_text(sample), 2, 4) for sample in (
                 ep4 + ep5.replace("第5集\n5-1", "4-2"), ep4 + ep5.replace("5", "6"), ep4[4:] + ep5,
@@ -1840,6 +1957,8 @@ def run_self_test() -> int:
             mapping.write_text(invalid, encoding="utf-8")
             assert_case("逐集新表" + label, "R05" in run(*gate, *sources) and "R05" in run(*verify)
                         and check_episode_mapping(mapping, [4, 5], None)[0]["severity"] == "FAIL")
+        assert_case("非复刻模式核销不要求主案例配对", all(
+            not run(*verify, "--mode", mode) for mode in ("adaptation", "continuation", "imitation")))
         mapping.write_text(legacy_table, encoding="utf-8")
         previous = check_episode_mapping(mapping, [4, 5], None)
         assert_case("旧逐集表兼容但提示补期待，不要求原场动作同构",
@@ -2046,17 +2165,18 @@ def main(argv: list[str] | None = None) -> int:
         "--mode",
         choices=["recreation", "fusion", "imitation", "continuation", "adaptation"],
         default=None,
-        help="写作模式（用于条件激活相应闸门）",
+        help="逐集复刻用 recreation，逐集复刻融合用 fusion；仅借多剧手法沿用主模式，纯原创省略",
     )
     parser.add_argument("--prev", default=None, help="上一批正文路径（校验跨批编号，并报告上批使用的【动作】【画面】【对话】行标签）")
     parser.add_argument(
         "--ref",
         action="append",
         default=[],
-        help="主案例本批完整集正文/精拆，可按集顺序重复传入同一剧的文件",
+        help="参考正文/精拆。逐集复刻或复刻融合仅按顺序传入同一主案例本批完整集；其他模式可重复传入多部参考",
     )
+    parser.add_argument("--check-plan", metavar="文件", help="单独检查新版完整立项方案六节结构，仅可搭配 --json")
     parser.add_argument("--plan", default=None, help="创作方案路径（GATE-SPEC 支持角色、参考专名、保留项和可重复的 signature_lines: 标志性原句）")
-    parser.add_argument("--mapping", default=None, help="写作对应路径（逐集复刻、融合必传；R05 核验期待、推进、因果与实际落点的记录）")
+    parser.add_argument("--mapping", default=None, help="写作对应路径（逐集复刻含复刻融合必传；R05 核验期待、推进、因果与实际落点的记录）")
     parser.add_argument("--retain", action="append", default=[], help="用户明确指定的保留项（可重复传，自动豁免 R01/R02/R03）")
 
     # Gate 3 handoff verification
@@ -2069,14 +2189,27 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--self-test", action="store_true", help="运行内置回归自测")
     args = parser.parse_args(argv)
 
+    if args.check_plan is not None and any(
+        value != parser.get_default(key) for key, value in vars(args).items() if key not in ("check_plan", "json")
+    ):
+        parser.error("--check-plan 是独立检查，仅可搭配 --json。")
     if args.self_test:
         return run_self_test()
 
-    if not args.script and not args.verify_handoff:
-        parser.error("请提供待检剧本路径，或指定 --verify-handoff / --self-test。")
+    if not args.script and not args.verify_handoff and args.check_plan is None:
+        parser.error("请提供待检剧本路径，或指定 --check-plan / --verify-handoff / --self-test。")
 
     issues: list[dict[str, Any]] = []
     payload: dict[str, Any] = {}
+    if args.check_plan is not None:
+        path = Path(args.check_plan)
+        try:
+            issues.extend(check_plan(path.read_text(encoding="utf-8-sig")))
+        except (OSError, UnicodeError) as exc:
+            print(f"[ERROR] 无法读取立项方案：{path}：{exc}", file=sys.stderr)
+            return 2
+        payload["plan_path"] = str(path)
+
     legacy = args.legacy_scenes or args.expected_scenes is not None
     if legacy and (args.expected_episodes is not None or args.ref_start is not None):
         parser.error("旧场次复查与分集参数不能混用。")
@@ -2153,9 +2286,9 @@ def main(argv: list[str] | None = None) -> int:
             pair_issues, ref_rows = check_pairs(target_rows, primary, args.ref_start)
             issues.extend(pair_issues)
             if args.mode == "fusion" and not args.aux_ref:
-                issues.append(dict(severity="FAIL", code="E01", line=0, message="融合需用 --aux-ref 指明辅助来源。"))
+                issues.append(dict(severity="FAIL", code="E01", line=0, message="逐集复刻融合需用 --aux-ref 指明辅助来源。"))
             if not args.mapping:
-                issues.append(dict(severity="FAIL", code="R05", line=0, message="逐集复刻或融合必须提供 --mapping 写作对应。"))
+                issues.append(dict(severity="FAIL", code="R05", line=0, message="逐集复刻（含复刻融合）必须提供 --mapping 写作对应。"))
         issues.extend(check_reference_gates(parsed, ref_docs, spec, retained, is_fusion=args.mode == "fusion"))
         cad_issues, cad_meta = check_dialogue_cadence(parsed, primary)
         issues.extend(cad_issues)

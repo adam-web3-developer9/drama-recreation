@@ -1,7 +1,7 @@
 interface:
   display_name: "短剧复刻·融合·续写·改编"
-  short_description: "短剧逐集复刻受众情绪、原创冲突，支持融合、续写、改编与榆钱审稿"
-  default_prompt: "使用 $drama-recreation，按任务选择创作或审改；选题与审稿按需调用内置榆钱引擎。复刻先读完整原集，明确谁为什么期待什么，再用本剧人物原创冲突，逐集核对情绪推进、兑现和卡点。仅按明确要求锁定事件或演法。"
+  short_description: "从受众出发设定背景、人物与大纲，逐集复刻、融合、续写、改编与榆钱审稿"
+  default_prompt: "使用 $drama-recreation，按任务选择创作或审改；立项先定受众与具体回报，再设计背景、人物、主线和开篇，按榆钱方法检查选题或审稿。复刻先读完整原集，明确谁为什么期待什么，再用本剧人物原创冲突，逐集核对情绪推进、兑现和卡点。仅按明确要求锁定事件或演法。"
   icon_small: "assets/icon.svg"
   icon_large: "assets/icon.svg"
 policy:
