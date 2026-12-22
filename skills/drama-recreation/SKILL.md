@@ -1,6 +1,6 @@
 ---
 name: drama-recreation
-description: 中文短剧逐集一比一复刻（骨同·筋同·肉异）、多剧融合、续写、网文改编、对标仿写与剧本定点精修。内置榆钱·爆款编剧与审稿引擎，用于短剧和漫剧的受众定位、选题立项、背景与角色设定、主线大纲、前三集试写、六分法则评分、投稿审改。复刻默认逐集还原具体受众的代入、期待与回报，用新故事原创事件；明确指定才锁定事件或演法。视频拉片走 drama-breakdown，上剧包装走 drama-packaging。
+description: 中文短剧逐集一比一复刻（骨同·筋同·肉异）、多剧融合、续写、网文改编、对标仿写与剧本定点精修。支持理智原创：从用户给的一段文字出发，设计原创短剧故事或写成剧本。内置榆钱·爆款编剧与审稿引擎，用于短剧和漫剧的受众定位、选题立项、背景与角色设定、主线大纲、前三集试写、六分法则评分、投稿审改。复刻默认逐集还原具体受众的代入、期待与回报，用新故事原创事件；明确指定才锁定事件或演法。支持第一集爆款开头创作、片头反推分析、已定口播逐句配画面。整集视频拉片走 drama-breakdown，上剧包装走 drama-packaging。
 ---
 
 # 短剧复刻·融合·续写·改编核心编剧规范
@@ -11,14 +11,18 @@ description: 中文短剧逐集一比一复刻（骨同·筋同·肉异）、多
 
 | 用户要求 | 模式 | 必读资料（按需加载） |
 | --- | --- | --- |
+| 爆款开头、开场解说、原声冷开场、片头反推或给已定口播配画面 | 爆款开头（局部） | [开头处理](references/opening/guide.md)；新写或重写解说按[创作指令](references/opening/write.md)，先实读[端木课例](references/opening/course.md)、[冷灶明火](references/opening/examples/stove.md)、[乡厨炸场](references/opening/examples/chef.md)的原句与画面；原声戏按需查[五剧对照](references/opening/cases.md) |
 | 复刻爆款、逐集一比一、复刻受众情绪，或明确指定事件与演法 | 复刻（默认受众情绪级） | [recreation.md](references/recreation.md)、[writing-gates.md](references/writing-gates.md)、完整参考原集（正文或含原文的精拆）、已有《推进情绪与表现手法》 |
 | 接着结尾写、续写若干集 | 续写 | [continuation.md](references/continuation.md)、[writing-gates.md](references/writing-gates.md)、采用稿（开头 5 集和最近 5 集完整原文、中间五集概括与活设定）；有参考案例时加读 [case-alignment.md](references/case-alignment.md) 及所借阶段的完整片段 |
 | 多个剧本融合、一比一融合复刻/续写、综合多案例写作 | 多剧融合（叠加原创/复刻/续写/改编/仿写） | [case-alignment.md](references/case-alignment.md) + 对应主模式文件 + [writing-gates.md](references/writing-gates.md) + 所借完整片段及已有手法资料；逐集复刻实读主案例完整原集 |
 | 网文改编、把小说章节或大纲改成短剧 | 网文改编 | [adaptation.md](references/adaptation.md)、[writing-gates.md](references/writing-gates.md)、指定原著章段或大纲 |
 | 对标仿写、借参考剧指定冲突/节奏/手法写新故事 | 对标仿写 | [imitation.md](references/imitation.md)、[writing-gates.md](references/writing-gates.md)、参考片段及目标设定 |
+| 理智原创、按理智老师的方法原创，或给一段文字要求据此创作全新故事 | 理智原创 | [理智原创](references/original/guide.md)；按创作意图，不分素材类型。仅提供文字不触发；已指定复刻、融合、续写、改编或仿写时沿用原模式。 |
 | 选题、立项、故事背景、世界观、人物小传、关系、长纲、前三集方案、原创试写 | 策划与编剧 | [创作方案模板](references/project-records.md#首次创作方案保存与模板) 对应项与[榆钱创作法](references/yuqian/writing.md)；有原作时叠加相应主模式 |
 | 榆钱审稿、六分法则、投稿评估、诊断为什么不想追、改稿复审 | 审稿与改稿 | [榆钱引擎](references/yuqian/engine.md) 与 [交付检查](references/checks.md) 相关项；只审不改，明确要求改稿才写替换稿 |
 | 仅检查、修改某处、修正资料 | 定点处理 | 对应整集及指定片段、指定原场/原著依据及 [checks.md](references/checks.md) 相关项 |
+
+只做开头时按指定片段和所需原文取证，不启动完整立项、整集写作或批次验收。与整集任务一起提出时，在原模式上加开头处理，未选定的候选不写入正文。
 
 完整立项默认用榆钱的受众、设定、人设判断，不必点名。点名榆钱、承影、六分法则或要求内容审稿时加载[榆钱引擎](references/yuqian/engine.md)。已有复刻、融合、续写、改编或仿写任务保留主模式，只叠加所需的创作或审稿判断。常规格式检查不加载，不默认给每批打分。
 
