@@ -1,0 +1,8 @@
+# 本地参考素材与分析产物
+/参考素材/
+
+# 仓库根目录的本地生产任务脚本
+/ep[0-9]*-*.mjs
+/episode-*.mjs
+/fullreview-*.mjs
+/production-*.mjs
