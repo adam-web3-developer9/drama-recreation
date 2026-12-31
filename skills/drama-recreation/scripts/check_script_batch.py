@@ -8,7 +8,8 @@ Design philosophy:
   review in references/writing-gates.md.
 
 Checks:
-  P01/P02 [FAIL] Opt-in --check-plan: full plan headings and nonempty sections only.
+  P01/P02 [FAIL] Opt-in --check-plan: full plan headings and nonempty sections only
+                 (with `--track strict`, `选题判断` is optional).
   G01 [FAIL] Industry-standard screenplay format & clean-body hygiene
              (scene headers, character lists, no spoken dialogue inside △ lines,
              no invalid speakers or bare VO/OS, no leaked breakdown/meta tags,
@@ -27,7 +28,8 @@ Checks:
              passed `--ref` scenes; advisory only, never FAIL).
   D01 [WARN] Anti-monologue-packing radar (flags >=85-char spoken / >=110-char OS
              lines and adjacent >=65-char lines by the same speaker; advisory only).
-  R05 [FAIL/WARN] Episode mapping presence, audience expectation, progression, new causality & landing (structure only).
+  R05 [FAIL/WARN] Dual-track episode mapping check: strict 1:1 (skeleton/craft/rationalization)
+                  or emotion (audience/progression/causality) + landing & track consistency.
   E01/E02 Episode pairing & capacity signals (semantic review still required).
   H01..H06 [FAIL/WARN] Gate 3 `--verify-handoff` artifact & index completeness.
 
@@ -488,8 +490,8 @@ def has_plan_content(body: str) -> bool:
     return False
 
 
-def check_plan(text: str) -> list[dict[str, Any]]:
-    """Check the six H2 sections in project-records.md; keep source line numbers."""
+def check_plan(text: str, track: str | None = None) -> list[dict[str, Any]]:
+    """Check the H2 sections in project-records.md; with track='strict', 选题判断 is optional."""
     # Remove whole anchor blocks before stripping ordinary comments, including fake headings.
     text = re.sub(r'<!--\s*GATE-SPEC:BEGIN\s*-->.*?(?:<!--\s*GATE-SPEC:END\s*-->|\Z)|'
                   r'<!--.*?(?:-->|\Z)|^ {0,3}(`{3,}|~{3,})[^\n]*\n.*?(?:^ {0,3}\1[ \t]*$|\Z)',
@@ -511,7 +513,10 @@ def check_plan(text: str) -> list[dict[str, Any]]:
         if not has_plan_content(text[heading.end():end]):
             issues.append(dict(severity='FAIL', code='P02', line=line,
                                message=f'「{title}」缺少有效内容，不能只留表头、注释或占位。'))
-    for title in PLAN_SECTIONS:
+    required_sections = tuple(
+        title for title in PLAN_SECTIONS if not (track == 'strict' and title == '选题判断')
+    )
+    for title in required_sections:
         if title not in seen:
             issues.append(dict(severity='FAIL', code='P01', line=0, message=f'缺少二级标题「## {title}」。'))
     return issues
@@ -1098,7 +1103,7 @@ def check_mapping_file(
             "severity": "FAIL",
             "code": "R05",
             "line": 1,
-            "message": f"缺少写作对应文件：`{mapping_path}`（复刻/融合须先记录逐集受众期待、变化与新稿因果）。",
+            "message": f"缺少写作对应文件：`{mapping_path}`（逐集复刻/复刻融合须先按对应轨道记录写作对应）。",
         })
         return issues
 
@@ -1117,15 +1122,15 @@ def check_mapping_file(
             "severity": "WARN",
             "code": "R05",
             "line": 1,
-            "message": "写作对应未识别到本剧如何承接这一拍的记录，请核对已有内容。",
+            "message": "写作对应未识别到本剧如何承接这一拍的记录，请核对合理化设计或本剧因果。",
         })
 
-    if not any(k in text for k in ("情绪推进与卡点", "表现手法", "动作与对白", "动作对白", "演法", "拆句", "短句", "实物", "筋")):
+    if not any(k in text for k in ("情绪推进与卡点", "原场表现手法", "表现手法", "动作与对白", "动作对白", "演法", "拆句", "短句", "实物", "筋")):
         issues.append({
             "severity": "WARN",
             "code": "R05",
             "line": 1,
-            "message": "写作对应未识别到期待如何变化、兑现到哪一步的记录，核对情绪推进与卡点。",
+            "message": "写作对应未识别到原场表现手法或情绪推进与卡点的记录，请核对已有内容。",
         })
 
     if "写后" not in text and "实际落点" not in text and "纠偏" not in text:
@@ -1231,7 +1236,7 @@ def episode_stats(doc: ParsedScript) -> list[dict[str, int]]:
 
 
 def check_pairs(target: list[dict[str, int]], sources: list[ParsedScript],
-                ref_start: int | None) -> tuple[list[dict[str, Any]], list[dict[str, int]]]:
+                ref_start: int | None, track: str | None = None) -> tuple[list[dict[str, Any]], list[dict[str, int]]]:
     issues = []
     refs = []
     for source in sources:
@@ -1249,33 +1254,98 @@ def check_pairs(target: list[dict[str, int]], sources: list[ParsedScript],
             # Advisory only: silent scenes, pauses and a change of staging can justify a large delta.
             a, b = new['chars'], old['chars']
             if abs(a - b) >= 30 and abs(a - b) > b * 0.30:
+                if track == 'strict':
+                    hint = "回读逐场回合、动作停顿与交锋密度是否演足，不按字数硬凑。"
+                elif track == 'emotion':
+                    hint = "回读受众期待与情绪变化是否演足，不按字数填戏。"
+                else:
+                    hint = "回读本集推进与节奏/期待变化是否演足，不按字数填戏。"
                 issues.append(dict(severity='WARN', code='E02', line=0,
-                                   message=f"第{new['episode']}集对白量 {a} 字，原第{old['episode']}集 {b} 字，回读期待变化是否演足，不按字数填戏。"))
+                                   message=f"第{new['episode']}集对白量 {a} 字，原第{old['episode']}集 {b} 字，{hint}"))
     return issues, [] if any(i["severity"] == "FAIL" for i in issues) else refs
 
 
-def check_episode_mapping(path: Path, episodes: list[int], ref_start: int | None) -> list[dict[str, Any]]:
-    """Validate the actual per-episode rows, not just a Markdown heading."""
+TRACK_LABELS = {
+    'strict': '一比一复刻（骨架与演法级）',
+    'emotion': '情绪复刻（受众回报级）',
+}
+
+
+def detect_declared_track(lines: list[str]) -> tuple[str | None, int]:
+    """Detect optional `复刻轨道：...` declaration outside markdown tables."""
+    for line_no, raw in enumerate(lines, 1):
+        stripped = raw.strip()
+        if not stripped or stripped.startswith('|'):
+            continue
+        m = re.search(r"复刻轨道\s*[*`]*\s*[:：]\s*([^\n]+)", stripped)
+        if not m:
+            continue
+        val = re.sub(r"[*`（）()【】\[\]]", " ", m.group(1)).strip()
+        head = val.split()[0].lower() if val else ""
+        if head in ('strict', '一比一复刻', '一比一融合复刻', '骨架与演法级') or (
+            ('一比一' in val or re.search(r'\bstrict\b', val, re.I)) and '情绪' not in val and not re.search(r'\bemotion\b', val, re.I)
+        ):
+            return 'strict', line_no
+        if head in ('emotion', '情绪复刻', '情绪融合复刻', '受众回报级', '受众情绪级') or (
+            ('情绪' in val or re.search(r'\bemotion\b', val, re.I)) and '一比一' not in val and not re.search(r'\bstrict\b', val, re.I)
+        ):
+            return 'emotion', line_no
+    return None, 0
+
+
+def check_episode_mapping(
+    path: Path, episodes: list[int], ref_start: int | None, track: str | None = None
+) -> list[dict[str, Any]]:
+    """Validate per-episode mapping rows for both strict 1:1 and emotion recreation tracks."""
     rows = []
     keys = ('新集', '原集', '写后实际落点')
-    experience = ('受众与期待', '情绪推进与卡点', '本剧因果')
+    strict_cols = ('去壳骨架与原集卡点', '原场表现手法', '合理化设计')
+    strict_markers = ('去壳骨架与原集卡点', '原场表现手法')
+    emotion_cols = ('受众与期待', '情绪推进与卡点', '本剧因果')
     indices = None
     legacy_line = None
 
-    def fail(message: str) -> list[dict[str, Any]]:
-        return [dict(severity='FAIL', code='R05', line=line_no, message=f'{path.name}：{message}')]
+    lines = path.read_text(encoding='utf-8-sig').splitlines()
+    declared_track, declared_line = detect_declared_track(lines)
+    if track and declared_track and track != declared_track:
+        return [dict(
+            severity='FAIL', code='R05', line=declared_line,
+            message=f"{path.name}：表前声明复刻轨道为「{TRACK_LABELS[declared_track]}」，与命令行 `--track {track}` 冲突，请核对轨道。",
+        )]
+    effective_track = track or declared_track
 
-    for line_no, raw in enumerate(path.read_text(encoding='utf-8-sig').splitlines(), 1):
+    def fail(message: str, line: int = 0) -> list[dict[str, Any]]:
+        return [dict(severity='FAIL', code='R05', line=line or line_no, message=f'{path.name}：{message}')]
+
+    line_no = 0
+    for line_no, raw in enumerate(lines, 1):
         if not raw.strip().startswith('|'):
             indices = None
             continue
         cells = [c.strip().strip('`*').strip() for c in raw.strip()[1:].removesuffix('|').split('|')]
         if all(k in cells for k in keys):
-            # Legacy episode tables remain readable. Once upgraded, require the full new contract.
-            columns = keys
-            if any(k in cells for k in experience):
-                columns += experience
+            has_strict = any(k in cells for k in strict_markers)
+            has_emotion = any(k in cells for k in emotion_cols)
+            if effective_track == 'strict':
+                if has_emotion and not has_strict:
+                    return fail(
+                        f"当前按一比一复刻（strict）核验，但逐集表为情绪复刻表头，请核对轨道或改用一比一列（{'、'.join(strict_cols)}）。"
+                    )
+                columns = keys + strict_cols
+            elif effective_track == 'emotion':
+                if has_strict and not has_emotion:
+                    return fail(
+                        f"当前按情绪复刻（emotion）核验，但逐集表为一比一复刻表头，请核对轨道或改用情绪列（{'、'.join(emotion_cols)}）。"
+                    )
+                columns = keys + emotion_cols
+            elif has_strict and has_emotion:
+                columns = keys + strict_cols + emotion_cols
+            elif has_strict:
+                columns = keys + strict_cols
+            elif has_emotion:
+                columns = keys + emotion_cols
             else:
+                columns = keys
                 legacy_line = line_no
             for key in columns:
                 if cells.count(key) != 1:
@@ -1297,10 +1367,10 @@ def check_episode_mapping(path: Path, episodes: list[int], ref_start: int | None
     first = ref_start if ref_start is not None else (episodes[0] if episodes else 1)
     if not rows or rows != [(ep, first + i) for i, ep in enumerate(episodes)]:
         return [dict(severity='FAIL', code='R05', line=0,
-                     message=f'{path.name} 需逐集一行（新集、原集、写后实际落点），核对集号、顺序及遗漏。')]
+                     message=f'{path.name} 需逐集一行（新集、原集、写后实际落点及对应轨道列），核对集号、顺序及遗漏。')]
     if legacy_line is not None:
         return [dict(severity='WARN', code='R05', line=legacy_line,
-                     message=f'{path.name}：旧表只核集号与落点；新写批次请补受众与期待、情绪推进与卡点、本剧因果。')]
+                     message=f'{path.name}：旧表只核集号与落点；新写批次请按轨道补齐一比一复刻列（去壳骨架与原集卡点、原场表现手法、合理化设计）或情绪复刻列（受众与期待、情绪推进与卡点、本剧因果）。')]
     return []
 
 
@@ -1342,7 +1412,8 @@ def verify_handoff(
     range_str: str,
     mode: str | None,
     explicit_script: Path | None,
-    *, previous: ParsedScript | None = None, legacy: bool = False, ref_start: int | None = None,
+    *, previous: ParsedScript | None = None, legacy: bool = False,
+    ref_start: int | None = None, track: str | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     issues: list[dict[str, Any]] = []
     unit = "场" if legacy else "集"
@@ -1356,6 +1427,8 @@ def verify_handoff(
         ("expected_scenes" if legacy else "expected_episodes"): expected_count,
         "checked_files": {},
     }
+    if track:
+        meta["track"] = track
 
     if not project_dir.is_dir():
         issues.append({
@@ -1450,7 +1523,7 @@ def verify_handoff(
     if mapping_file is not None:
         meta["checked_files"]["writing_mapping"] = str(mapping_file)
         if not legacy and mode in ("recreation", "fusion") and expected_count <= 5:
-            issues.extend(check_episode_mapping(mapping_file, list(range(start, end + 1)), ref_start))
+            issues.extend(check_episode_mapping(mapping_file, list(range(start, end + 1)), ref_start, track=track))
     elif mode in ("recreation", "fusion", "imitation"):
         issues.append({
             "severity": "FAIL",
@@ -1512,12 +1585,14 @@ def format_report(payload: dict[str, Any]) -> str:
         f"写作闸门机检结果：{summary['overall']}（FAIL {summary['fail']} / WARN {summary['warn']}）",
     ]
     if "plan_path" in payload:
-        lines.append(f"完整立项方案：{payload['plan_path']} ｜ 仅核对六节标题与内容非空，不评估创作质量。")
+        track_note = f"（一比一复刻轨道，选题判断可选）" if payload.get("track") == "strict" else "（完整六节）"
+        lines.append(f"立项方案：{payload['plan_path']}{track_note} ｜ 仅核对章节标题与内容非空，不评估创作质量。")
     if "script_stats" in payload:
         st = payload["script_stats"]
+        track_part = f" ｜ 复刻轨道 {TRACK_LABELS[st['track']]}" if st.get("track") else ""
         lines.append(
             f"正文统计：{st['path']} ｜ 集头 {st['episodes']} / 场次 {st['scenes']} / "
-            f"动作行 {st['action_lines']} / 对白行 {st['dialogue_lines']}"
+            f"动作行 {st['action_lines']} / 对白行 {st['dialogue_lines']}{track_part}"
         )
         def describe(row: dict[str, int]) -> str:
             return (f"第{row['episode']}集 {row['scenes']}场 / 动作{row['actions']}行 / "
@@ -1543,8 +1618,9 @@ def format_report(payload: dict[str, Any]) -> str:
                 )
     if "handoff" in payload:
         hf = payload["handoff"]
+        hf_track = f" ｜ 复刻轨道 {TRACK_LABELS[hf['track']]}" if hf.get("track") else ""
         lines.append(
-            f"落盘核销：{hf['project']} ｜ 版本 {hf['version']} ｜ 范围 {hf['range']} {hf['unit']}"
+            f"落盘核销：{hf['project']} ｜ 版本 {hf['version']} ｜ 范围 {hf['range']} {hf['unit']}{hf_track}"
         )
     if not payload["issues"]:
         lines.append("[PASS] 全部客观硬底线通过。")
@@ -1847,11 +1923,11 @@ def run_self_test() -> int:
                     "--retain", "空箱子，赎人命。") == (0, []))
 
         # The same optional anchor file is not a complete plan. Only --check-plan cares.
-        def plan_cli(text: str) -> tuple[int, list[str]]:
+        def plan_cli(text: str, *extra: str) -> tuple[int, list[str]]:
             plan.write_text(text, encoding="utf-8-sig")
             output = StringIO()
             with redirect_stdout(output):
-                status = main(["--check-plan", str(plan), "--json"])
+                status = main(["--check-plan", str(plan), *extra, "--json"])
             report = json.loads(output.getvalue())
             return status, [i["code"] for i in report["issues"]]
 
@@ -1862,7 +1938,14 @@ def run_self_test() -> int:
                 "## 选题判断\n- 风险：弃车的代价不够直观。\n"
                 "## 主线与分阶段大纲\n父子从分开到同行。\n## 开篇与前三集\n")
         complete = full + "第1集：儿子把伞偏向父亲。\n" + anchors
+        strict_plan_no_scoring = complete.replace("## 选题判断\n- 风险：弃车的代价不够直观。\n", "")
         assert_case("完整方案允许表格、单集与市场待核", plan_cli(complete) == (0, []))
+        assert_case("一比一复刻方案允许省略选题判断，默认/情绪轨仍必查",
+                    plan_cli(strict_plan_no_scoring, "--track", "strict") == (0, [])
+                    and plan_cli(strict_plan_no_scoring) == (1, ["P01"])
+                    and plan_cli(strict_plan_no_scoring, "--track", "emotion") == (1, ["P01"]))
+        assert_case("一比一复刻方案若写了选题判断仍须非空",
+                    plan_cli(complete.replace("- 风险：弃车的代价不够直观。", "待补"), "--track", "strict") == (1, ["P02"]))
         assert_case("方案首列分析不能被待核的市场数据抵消", plan_cli(
             full + "|首场分析|市场数据|\n|---|---|\n|父亲弃车才让儿子相信自己没被抛下|待核|") == (0, []))
         assert_case("方案只认同名二级标题", plan_cli(complete.replace('## 选题判断', '### 选题判断')) == (1, ['P01']))
@@ -1961,9 +2044,52 @@ def run_self_test() -> int:
             not run(*verify, "--mode", mode) for mode in ("adaptation", "continuation", "imitation")))
         mapping.write_text(legacy_table, encoding="utf-8")
         previous = check_episode_mapping(mapping, [4, 5], None)
-        assert_case("旧逐集表兼容但提示补期待，不要求原场动作同构",
-                    len(previous) == 1 and previous[0]["severity"] == "WARN" and run(*verify) == ["R05"])
+        assert_case("旧逐集表兼容但提示补对应轨道列；显式 --track 强拦旧表",
+                    len(previous) == 1 and previous[0]["severity"] == "WARN" and run(*verify) == ["R05"]
+                    and check_episode_mapping(mapping, [4, 5], None, track="strict")[0]["severity"] == "FAIL"
+                    and check_episode_mapping(mapping, [4, 5], None, track="emotion")[0]["severity"] == "FAIL")
+
+        strict_table = (
+            "复刻轨道：一比一复刻\n\n"
+            "| 新集 | 原集 | 来源与版本 | 集内定位 | 去壳骨架与原集卡点 | 原场表现手法 | 合理化设计 | 写后实际落点 |\n"
+            "|---|---|---|---|---|---|---|---|\n"
+            "| 4 | 第4集 | 甲剧 v1 | 4-1 → 4-1 | 两次试探后交出座位 | 停顿后让位＋短句收口 | 老师傅让出值班椅 | 小林坐下 |\n"
+            "| 第5集 | 5 | 甲剧 v1 | 5-1 → 5-1 | 独自守夜锁门收尾 | 沉默锁门留悬念 | 小林独自守完夜班 | 小林下班 |\n"
+        )
+        mapping.write_text(strict_table, encoding="utf-8")
+        assert_case("一比一复刻正式表 0 WARN（自动识别、显式 strict 及融合核销均通过）",
+                    check_episode_mapping(mapping, [4, 5], None) == []
+                    and run(*verify) == []
+                    and run(*verify, "--track", "strict") == []
+                    and run(*gate, *sources, "--track", "strict") == ["E02", "E02"]
+                    and run(*gate, *sources, "--mode", "fusion", "--track", "strict", "--aux-ref", sources[1]) == ["E02", "E02"])
+        for label, invalid in (("缺骨架列", strict_table.replace("去壳骨架与原集卡点", "骨架")),
+                               ("空手法", strict_table.replace("停顿后让位＋短句收口", "待补")),
+                               ("空合理化", strict_table.replace("老师傅让出值班椅", "同上"))):
+            mapping.write_text(invalid, encoding="utf-8")
+            assert_case("一比一复刻表" + label, "R05" in run(*gate, *sources, "--track", "strict")
+                        and check_episode_mapping(mapping, [4, 5], None, track="strict")[0]["severity"] == "FAIL")
+        mapping.write_text(strict_table, encoding="utf-8")
+        assert_case("一比一表与 --track emotion 冲突硬拦 R05",
+                    check_episode_mapping(mapping, [4, 5], None, track="emotion")[0]["severity"] == "FAIL"
+                    and "R05" in run(*verify, "--track", "emotion"))
+        mapping.write_text(strict_table.replace("复刻轨道：一比一复刻\n\n", ""), encoding="utf-8")
+        assert_case("无表前声明的一比一表仍可与 --track emotion 冲突硬拦",
+                    check_episode_mapping(mapping, [4, 5], None, track="emotion")[0]["severity"] == "FAIL")
+        mapping.write_text("复刻轨道：一比一复刻\n\n" + table, encoding="utf-8")
+        assert_case("表前声明一比一但填情绪表自动硬拦 R05",
+                    check_episode_mapping(mapping, [4, 5], None)[0]["severity"] == "FAIL")
         mapping.write_text(table, encoding="utf-8")
+        assert_case("情绪复刻表显式 --track emotion 通过，传 --track strict 硬拦",
+                    run(*verify, "--track", "emotion") == []
+                    and check_episode_mapping(mapping, [4, 5], None, track="strict")[0]["severity"] == "FAIL")
+        with redirect_stderr(StringIO()):
+            try:
+                main([str(body), "--mode", "continuation", "--track", "strict"])
+            except SystemExit as exc:
+                assert_case("非复刻模式拒绝 --track", exc.code == 2)
+            else:
+                assert_case("非复刻模式拒绝 --track", False)
         overlap = docs / "五集概括/第004-005集.md"
         overlap.write_text("重复。", encoding="utf-8")
         assert_case("五集概括重叠", "H03" in run(*verify))
@@ -2167,6 +2293,12 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="逐集复刻用 recreation，逐集复刻融合用 fusion；仅借多剧手法沿用主模式，纯原创省略",
     )
+    parser.add_argument(
+        "--track",
+        choices=["strict", "emotion"],
+        default=None,
+        help="复刻轨道（适用于 recreation / fusion 或 --check-plan）：strict=一比一复刻（骨架与演法级），emotion=情绪复刻（受众回报级）；省略时按写作对应表自动识别，传入则强校验防串轨",
+    )
     parser.add_argument("--prev", default=None, help="上一批正文路径（校验跨批编号，并报告上批使用的【动作】【画面】【对话】行标签）")
     parser.add_argument(
         "--ref",
@@ -2174,9 +2306,9 @@ def main(argv: list[str] | None = None) -> int:
         default=[],
         help="参考正文/精拆。逐集复刻或复刻融合仅按顺序传入同一主案例本批完整集；其他模式可重复传入多部参考",
     )
-    parser.add_argument("--check-plan", metavar="文件", help="单独检查新版完整立项方案六节结构，仅可搭配 --json")
+    parser.add_argument("--check-plan", metavar="文件", help="单独检查新版立项方案结构（一比一复刻可加 --track strict 使选题判断可选），仅可搭配 --json / --track")
     parser.add_argument("--plan", default=None, help="创作方案路径（GATE-SPEC 支持角色、参考专名、保留项和可重复的 signature_lines: 标志性原句）")
-    parser.add_argument("--mapping", default=None, help="写作对应路径（逐集复刻含复刻融合必传；R05 核验期待、推进、因果与实际落点的记录）")
+    parser.add_argument("--mapping", default=None, help="写作对应路径（逐集复刻含复刻融合必传；R05 按轨道核验一比一或情绪对应表及实际落点）")
     parser.add_argument("--retain", action="append", default=[], help="用户明确指定的保留项（可重复传，自动豁免 R01/R02/R03）")
 
     # Gate 3 handoff verification
@@ -2190,9 +2322,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.check_plan is not None and any(
-        value != parser.get_default(key) for key, value in vars(args).items() if key not in ("check_plan", "json")
+        value != parser.get_default(key) for key, value in vars(args).items() if key not in ("check_plan", "json", "track")
     ):
-        parser.error("--check-plan 是独立检查，仅可搭配 --json。")
+        parser.error("--check-plan 是独立检查，仅可搭配 --json 或 --track。")
     if args.self_test:
         return run_self_test()
 
@@ -2204,15 +2336,19 @@ def main(argv: list[str] | None = None) -> int:
     if args.check_plan is not None:
         path = Path(args.check_plan)
         try:
-            issues.extend(check_plan(path.read_text(encoding="utf-8-sig")))
+            issues.extend(check_plan(path.read_text(encoding="utf-8-sig"), track=args.track))
         except (OSError, UnicodeError) as exc:
             print(f"[ERROR] 无法读取立项方案：{path}：{exc}", file=sys.stderr)
             return 2
         payload["plan_path"] = str(path)
+        if args.track:
+            payload["track"] = args.track
 
     legacy = args.legacy_scenes or args.expected_scenes is not None
-    if legacy and (args.expected_episodes is not None or args.ref_start is not None):
-        parser.error("旧场次复查与分集参数不能混用。")
+    if legacy and (args.expected_episodes is not None or args.ref_start is not None or args.track is not None):
+        parser.error("旧场次复查与分集/轨道参数不能混用。")
+    if args.track is not None and args.check_plan is None and args.mode not in ('recreation', 'fusion'):
+        parser.error("--track 只适用于逐集复刻（recreation）、逐集复刻融合（fusion）或 --check-plan。")
     if args.ref_start is not None and args.mode not in ('recreation', 'fusion'):
         parser.error("--ref-start 只适用于逐集复刻和融合。")
     if args.ref_start is not None and args.ref_start < 1:
@@ -2283,7 +2419,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             issues.extend(episode_checks(parsed, expected, start, prev_parsed))
         if paired:
-            pair_issues, ref_rows = check_pairs(target_rows, primary, args.ref_start)
+            pair_issues, ref_rows = check_pairs(target_rows, primary, args.ref_start, track=args.track)
             issues.extend(pair_issues)
             if args.mode == "fusion" and not args.aux_ref:
                 issues.append(dict(severity="FAIL", code="E01", line=0, message="逐集复刻融合需用 --aux-ref 指明辅助来源。"))
@@ -2297,7 +2433,7 @@ def main(argv: list[str] | None = None) -> int:
             mapping = Path(args.mapping)
             issues.extend(check_mapping_file(mapping, ref_docs, spec, retained))
             if paired and mapping.is_file():
-                issues.extend(check_episode_mapping(mapping, [ep for _, ep in parsed.ep_headers], args.ref_start))
+                issues.extend(check_episode_mapping(mapping, [ep for _, ep in parsed.ep_headers], args.ref_start, track=args.track))
 
         action_cnt = sum(1 for sc in parsed.scenes for ln in sc.lines if ln.kind == "action")
         dialogue_cnt = sum(1 for sc in parsed.scenes for ln in sc.lines if ln.kind == "dialogue")
@@ -2311,6 +2447,8 @@ def main(argv: list[str] | None = None) -> int:
             "by_episode": target_rows,
             "reference_episodes": ref_rows,
         }
+        if args.track:
+            payload["script_stats"]["track"] = args.track
 
     if args.verify_handoff:
         if not args.project or not args.version or not args.range:
@@ -2322,7 +2460,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.range,
                 args.mode,
                 Path(args.script) if args.script else None,
-                previous=prev_parsed, legacy=legacy, ref_start=args.ref_start,
+                previous=prev_parsed, legacy=legacy, ref_start=args.ref_start, track=args.track,
             )
         except ValueError as exc:
             print(f"[ERROR] {exc}", file=sys.stderr)
